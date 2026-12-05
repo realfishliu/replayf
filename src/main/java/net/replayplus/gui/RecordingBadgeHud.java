@@ -33,9 +33,10 @@ public class RecordingBadgeHud extends TextHud {
     public static void tryRegister() {
         if (registered) return;
         try {
-            HudManager.register(new RecordingBadgeHud(), "ReplayF");
+            HudManager.register(new RecordingBadgeHud(), "replayf", "/assets/replayf/icon.png");
             registered = true;
-        } catch (Throwable ignored) {
+        } catch (Throwable t) {
+            t.printStackTrace();
             registered = false;
         }
     }
@@ -56,7 +57,12 @@ public class RecordingBadgeHud extends TextHud {
 
     @Override
     public Pair<Float, Float> defaultPosition() {
-        return new Pair<>(0.008f, 0.015f);
+        return new Pair<>(10.0f, 10.0f);
+    }
+
+    @Override
+    public boolean showByDefault() {
+        return true;
     }
 
     @Override
