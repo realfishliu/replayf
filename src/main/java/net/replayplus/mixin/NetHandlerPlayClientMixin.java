@@ -20,7 +20,7 @@ public abstract class NetHandlerPlayClientMixin {
         )
     )
     private void replayplus$beginHandleChat(C_47185453 packet, CallbackInfo ci) {
-        if (!ReplayPlayer.isPlayingReplay() && ReplayRecorder.isBufferingOrRecording()) {
+        if (!ReplayPlayer.isPlayingReplay() && ReplayRecorder.isActivelyRecording()) {
             ReplayRecorder.beginNetworkChatHandle();
         }
     }

@@ -46,9 +46,27 @@ public final class ReplayShareManager {
         IDLE,
         DOWNLOADING,
         VALIDATING,
+        AWAITING_CONFIRM,
         DONE,
         FAILED,
         CANCELLED
+    }
+
+    public static final class PendingImportPreview {
+        public final Path tempFile;
+        public final Path finalPath;
+        public final ReplayMetadata metadata;
+        public final String sourceHost;
+        public final long fileSizeBytes;
+
+        public PendingImportPreview(Path tempFile, Path finalPath, ReplayMetadata metadata,
+                                    String sourceHost, long fileSizeBytes) {
+            this.tempFile = tempFile;
+            this.finalPath = finalPath;
+            this.metadata = metadata;
+            this.sourceHost = sourceHost != null ? sourceHost : "";
+            this.fileSizeBytes = Math.max(0L, fileSizeBytes);
+        }
     }
 
     public static final long MAX_DOWNLOAD_BYTES = 100L * 1024L * 1024L; // 100 MB compressed cap
@@ -64,9 +82,14 @@ public final class ReplayShareManager {
     private static volatile String detail = "";
     private static volatile String errorMessage = null;
     private static volatile ReplayMetadata importedResult = null;
+    private static volatile PendingImportPreview pendingPreview = null;
     private static volatile boolean cancelRequested = false;
 
     private ReplayShareManager() {}
+
+    public static PendingImportPreview getPendingPreview() {
+        return pendingPreview;
+    }
 
     public static ImportStatus getStatus() {
         return status;
@@ -94,12 +117,55 @@ public final class ReplayShareManager {
 
     public static void resetState() {
         if (isBusy()) return;
+        cleanupPendingPreviewTemp();
         status = ImportStatus.IDLE;
         progress = 0f;
         detail = "";
         errorMessage = null;
         importedResult = null;
+        pendingPreview = null;
         cancelRequested = false;
+    }
+
+    private static void cleanupPendingPreviewTemp() {
+        PendingImportPreview p = pendingPreview;
+        pendingPreview = null;
+        if (p != null && p.tempFile != null) {
+            try { Files.deleteIfExists(p.tempFile); } catch (Throwable ignored) {}
+        }
+    }
+
+    public static ReplayMetadata confirmPendingImport() {
+        PendingImportPreview p = pendingPreview;
+        pendingPreview = null;
+        if (p == null) {
+            status = ImportStatus.FAILED;
+            errorMessage = "No pending import to confirm.";
+            return null;
+        }
+        try {
+            ReplayMetadata committed = commitPendingImport(p);
+            importedResult = committed;
+            progress = 1.0f;
+            detail = "Import complete.";
+            status = ImportStatus.DONE;
+            return committed;
+        } catch (Throwable t) {
+            try { Files.deleteIfExists(p.tempFile); } catch (Throwable ignored) {}
+            status = ImportStatus.FAILED;
+            errorMessage = t.getMessage() != null ? t.getMessage() : "Failed to save imported replay.";
+            return null;
+        }
+    }
+
+    public static void cancelPendingImport() {
+        cleanupPendingPreviewTemp();
+        if (!isBusy()) {
+            status = ImportStatus.IDLE;
+            progress = 0f;
+            detail = "";
+            errorMessage = null;
+        }
     }
 
     public static void requestCancel() {
@@ -187,6 +253,7 @@ public final class ReplayShareManager {
 
     public static void startImportAsync(final String rawUrl) {
         if (isBusy()) return;
+        cleanupPendingPreviewTemp();
         cancelRequested = false;
         status = ImportStatus.DOWNLOADING;
         progress = 0f;
@@ -196,15 +263,18 @@ public final class ReplayShareManager {
 
         Thread worker = new Thread(() -> {
             try {
-                ReplayMetadata res = downloadAndImportSync(rawUrl);
+                PendingImportPreview preview = prepareImportSync(rawUrl);
                 if (cancelRequested) {
+                    if (preview != null && preview.tempFile != null) {
+                        try { Files.deleteIfExists(preview.tempFile); } catch (Throwable ignored) {}
+                    }
                     status = ImportStatus.CANCELLED;
                     detail = "Cancelled.";
                 } else {
-                    importedResult = res;
+                    pendingPreview = preview;
                     progress = 1.0f;
-                    status = ImportStatus.DONE;
-                    detail = "Ready!";
+                    detail = "Ready for confirmation.";
+                    status = ImportStatus.AWAITING_CONFIRM;
                 }
             } catch (Throwable t) {
                 if (cancelRequested) {
@@ -226,6 +296,11 @@ public final class ReplayShareManager {
      * validates GZIP & .rplus headers/records via ReplayTimeline, extracts bundled metadata, and saves locally.
      */
     public static ReplayMetadata downloadAndImportSync(String rawUrl) throws IOException {
+        PendingImportPreview preview = prepareImportSync(rawUrl);
+        return commitPendingImport(preview);
+    }
+
+    public static PendingImportPreview prepareImportSync(String rawUrl) throws IOException {
         String normalized = normalizeShareUrl(rawUrl);
         URL targetUrl = new URL(normalized);
         validateUrlSafety(targetUrl);
@@ -233,13 +308,15 @@ public final class ReplayShareManager {
         Path replayDir = ReplayStorage.getReplayDir();
         Files.createDirectories(replayDir);
         Path tmpFile = replayDir.resolve(".import_" + System.nanoTime() + ".tmp");
+        boolean committed = false;
 
         try {
+            detail = "Connecting securely...";
             HttpURLConnection conn = openSafeConnection(targetUrl);
             try {
                 long contentLen = conn.getContentLengthLong();
                 if (contentLen > MAX_DOWNLOAD_BYTES) {
-                    throw new IOException("File exceeds maximum allowed size (64 MB).");
+                    throw new IOException("File exceeds maximum allowed size (100 MB).");
                 }
                 detail = "Downloading replay...";
 
@@ -261,14 +338,18 @@ public final class ReplayShareManager {
                             int copy = Math.min(n, 2 - headerRead);
                             System.arraycopy(buf, 0, headerCheck, headerRead, copy);
                             headerRead += copy;
-                            if (headerRead == 2 && ((headerCheck[0] & 0xFF) != 0x1F || (headerCheck[1] & 0xFF) != 0x8B)) {
-                                throw new IOException("Link did not return a valid .rplus file (expected GZIP data).");
+                            if (headerRead == 2) {
+                                boolean isGzip = (headerCheck[0] & 0xFF) == 0x1F && (headerCheck[1] & 0xFF) == 0x8B;
+                                boolean isZip = headerCheck[0] == 'P' && headerCheck[1] == 'K';
+                                if (!isGzip && !isZip) {
+                                    throw new IOException("Link did not return a valid .rplus file (expected GZIP or segmented archive).");
+                                }
                             }
                         }
 
                         downloaded += n;
                         if (downloaded > MAX_DOWNLOAD_BYTES) {
-                            throw new IOException("Download exceeded 64 MB size limit.");
+                            throw new IOException("Download exceeded 100 MB size limit.");
                         }
                         out.write(buf, 0, n);
                         if (contentLen > 0L) {
@@ -295,31 +376,50 @@ public final class ReplayShareManager {
             progress = 0.94f;
             detail = "Validating .rplus safety & records...";
 
-            ReplayTimeline tl = ReplayTimeline.load(tmpFile);
-            if (tl.packets.isEmpty() || tl.frames.isEmpty()) {
-                throw new IOException("Replay contains no playable packets or frames.");
-            }
-
-            String shortHash = shortSha256Hex(normalized + "_" + System.currentTimeMillis());
-            String stamp = new SimpleDateFormat("yyyyMMdd_HHmmss").format(new Date());
-            String localFile = "shared_" + stamp + "_" + shortHash + ".rplus";
-            Path finalPath = ReplayStorage.getReplayPath(localFile);
-            long sizeBytes = Files.size(tmpFile);
-
-            ReplayMetadata importedMeta = ReplayStorage.parseBundledMetadata(
-                    tl.bundledMetadataJson, localFile, sizeBytes, tl);
-            if (tl.bundledMetadataJson == null || tl.bundledMetadataJson.trim().isEmpty()) {
-                String fallbackTitle = inferFallbackTitleFromUrl(targetUrl);
-                if (!fallbackTitle.isEmpty()) {
-                    importedMeta.title = fallbackTitle;
+            ReplayMetadata importedMeta;
+            try (ReplayTimeline tl = ReplayTimeline.load(tmpFile)) {
+                if (tl.packets.isEmpty() || tl.frames.isEmpty()) {
+                    throw new IOException("Replay contains no playable packets or frames.");
                 }
-            }
 
-            Files.move(tmpFile, finalPath, StandardCopyOption.REPLACE_EXISTING);
-            ReplayStorage.saveMetadata(importedMeta);
-            return importedMeta;
+                String shortHash = shortSha256Hex(normalized + "_" + System.currentTimeMillis());
+                String stamp = new SimpleDateFormat("yyyyMMdd_HHmmss").format(new Date());
+                String localFile = "shared_" + stamp + "_" + shortHash + ".rplus";
+                Path finalPath = ReplayStorage.getReplayPath(localFile);
+                long sizeBytes = Files.size(tmpFile);
+
+                importedMeta = ReplayStorage.parseBundledMetadata(
+                        tl.bundledMetadataJson, localFile, sizeBytes, tl);
+                if (tl.bundledMetadataJson == null || tl.bundledMetadataJson.trim().isEmpty()) {
+                    String fallbackTitle = inferFallbackTitleFromUrl(targetUrl);
+                    if (!fallbackTitle.isEmpty()) {
+                        importedMeta.title = fallbackTitle;
+                    }
+                }
+
+                String host = targetUrl.getHost() != null ? targetUrl.getHost().toLowerCase(Locale.ROOT) : "";
+                PendingImportPreview preview = new PendingImportPreview(tmpFile, finalPath, importedMeta, host, sizeBytes);
+                committed = true;
+                return preview;
+            }
         } finally {
-            try { Files.deleteIfExists(tmpFile); } catch (Throwable ignored) {}
+            if (!committed) {
+                try { Files.deleteIfExists(tmpFile); } catch (Throwable ignored) {}
+            }
+        }
+    }
+
+    private static ReplayMetadata commitPendingImport(PendingImportPreview preview) throws IOException {
+        if (preview == null || preview.tempFile == null || preview.finalPath == null || !Files.exists(preview.tempFile)) {
+            throw new IOException("Temporary import file is missing.");
+        }
+        try {
+            Files.move(preview.tempFile, preview.finalPath, StandardCopyOption.REPLACE_EXISTING);
+            ReplayStorage.saveMetadata(preview.metadata);
+            ReplayStorage.enforceStorageLimit();
+            return preview.metadata;
+        } finally {
+            try { Files.deleteIfExists(preview.tempFile); } catch (Throwable ignored) {}
         }
     }
 

@@ -54,7 +54,7 @@ public abstract class EntityRendererMixin {
             }
             return;
         }
-        if (!ReplayRecorder.isBufferingOrRecording()) {
+        if (!ReplayRecorder.isActivelyRecording()) {
             return;
         }
         float baseFov = replayplus$computeVanillaBaseFov(partialTicks);

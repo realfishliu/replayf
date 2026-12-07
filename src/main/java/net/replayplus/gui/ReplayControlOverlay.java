@@ -23,18 +23,34 @@ public final class ReplayControlOverlay {
             return;
         }
 
-        if (!ReplayPlusConfig.INSTANCE.enabled || !ReplayPlusConfig.INSTANCE.showRecordingHud
-                || RecordingBadgeHud.isRegistered()) {
+        ReplayPlusConfig cfg = ReplayPlusConfig.INSTANCE;
+        if (!cfg.enabled || RecordingBadgeHud.isRegistered()) {
             return;
         }
-        if (ReplayRecorder.isInActiveMatch() || MatchLifecycleDetector.getPhase() == MatchLifecycleDetector.Phase.ENDING) {
-            long ms = ReplayRecorder.getCurrentRecordingDurationMs();
-            long sec = ms / 1000L;
-            String dur = String.format("%02d:%02d", sec / 60L, sec % 60L);
-            String game = MatchLifecycleDetector.getDetectedGameType();
-            String label = "§c● REC §f" + dur + (game != null && !game.isEmpty() ? (" §7· " + game) : "");
-            if (MatchLifecycleDetector.getPhase() == MatchLifecycleDetector.Phase.ENDING) {
-                label = "§e● ENDING §f" + dur;
+        boolean showManual = ReplayRecorder.isManualRecording() && cfg.showManualRecordingHud;
+        boolean showAuto = !ReplayRecorder.isManualRecording()
+                && (ReplayRecorder.isInActiveMatch() || MatchLifecycleDetector.getPhase() == MatchLifecycleDetector.Phase.ENDING)
+                && cfg.showAutoRecordingHud;
+        boolean showClip = ReplayRecorder.isClipBufferActive()
+                && !ReplayRecorder.isClipPausedByDisconnect()
+                && cfg.showClipRecordingHud;
+        String clipSuffix = showClip ? " §7· CLIP" : "";
+        if (showManual || showAuto || showClip) {
+            String label;
+            if (showManual) {
+                long sec = ReplayRecorder.getCurrentRecordingDurationMs() / 1000L;
+                label = "§c● MANUAL §f" + String.format("%02d:%02d", sec / 60L, sec % 60L) + clipSuffix;
+            } else if (showAuto) {
+                long sec = ReplayRecorder.getCurrentRecordingDurationMs() / 1000L;
+                String dur = String.format("%02d:%02d", sec / 60L, sec % 60L);
+                if (MatchLifecycleDetector.getPhase() == MatchLifecycleDetector.Phase.ENDING) {
+                    label = "§e● ENDING §f" + dur + clipSuffix;
+                } else {
+                    String game = MatchLifecycleDetector.getDetectedGameType();
+                    label = "§c● REC §f" + dur + (game != null && !game.isEmpty() ? (" §7· " + game) : "") + clipSuffix;
+                }
+            } else {
+                label = "§7● CLIP";
             }
             int w = fr.m_09235706(label) + 12;
             C_29058632.m_57734177(6, 6, 6 + w, 20, 0x88000000);

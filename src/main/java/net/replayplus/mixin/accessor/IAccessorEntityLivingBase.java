@@ -41,4 +41,25 @@ public interface IAccessorEntityLivingBase {
 
     @Accessor("f_00715684")
     void setLimbSwing(float v);
+
+    @Accessor("f_30673679")
+    int getNewPosRotationIncrements();
+
+    @Accessor("f_30673679")
+    void setNewPosRotationIncrements(int v);
+
+    @Accessor("f_50328601")
+    double getNewPosX();
+
+    @Accessor("f_76898687")
+    double getNewPosY();
+
+    @Accessor("f_20716028")
+    double getNewPosZ();
+
+    @Accessor("f_78195516")
+    double getNewRotationYaw();
+
+    @Accessor("f_88095020")
+    double getNewRotationPitch();
 }

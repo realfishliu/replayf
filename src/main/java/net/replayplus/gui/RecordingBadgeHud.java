@@ -81,14 +81,17 @@ public class RecordingBadgeHud extends TextHud {
     }
 
     private boolean isActivelyVisible() {
-        if (!ReplayPlusConfig.INSTANCE.enabled || !ReplayPlusConfig.INSTANCE.showRecordingHud) {
+        ReplayPlusConfig cfg = ReplayPlusConfig.INSTANCE;
+        if (!cfg.enabled || ReplayPlayer.isPlayingReplay()) {
             return false;
         }
-        if (ReplayPlayer.isPlayingReplay()) {
-            return false;
-        }
-        return ReplayRecorder.isInActiveMatch()
-                || MatchLifecycleDetector.getPhase() == MatchLifecycleDetector.Phase.ENDING;
+        boolean manualActive = ReplayRecorder.isManualRecording();
+        boolean autoActive = !manualActive && (ReplayRecorder.isInActiveMatch()
+                || MatchLifecycleDetector.getPhase() == MatchLifecycleDetector.Phase.ENDING);
+        boolean clipActive = ReplayRecorder.isClipBufferActive() && !ReplayRecorder.isClipPausedByDisconnect();
+        return (manualActive && cfg.showManualRecordingHud)
+                || (autoActive && cfg.showAutoRecordingHud)
+                || (clipActive && cfg.showClipRecordingHud);
     }
 
     @Override
@@ -99,7 +102,7 @@ public class RecordingBadgeHud extends TextHud {
     @Override
     protected List<TextRun> getTextRuns() {
         boolean preview = HudManager.isPreviewing(this) && !isActivelyVisible();
-        List<TextRun> runs = new ArrayList<>(4);
+        List<TextRun> runs = new ArrayList<>(5);
         if (preview) {
             runs.add(new TextRun("● ", COL_RED, true, false, false));
             runs.add(new TextRun("REC ", COL_RED, true, false, false));
@@ -110,19 +113,49 @@ public class RecordingBadgeHud extends TextHud {
         if (!isActivelyVisible()) {
             return runs;
         }
-        long ms = ReplayRecorder.getCurrentRecordingDurationMs();
-        long sec = ms / 1000L;
-        String dur = String.format("%02d:%02d", sec / 60L, sec % 60L);
-        if (MatchLifecycleDetector.getPhase() == MatchLifecycleDetector.Phase.ENDING) {
-            runs.add(new TextRun("● ENDING ", COL_YELLOW, true, false, false));
+        ReplayPlusConfig cfg = ReplayPlusConfig.INSTANCE;
+        boolean showManual = ReplayRecorder.isManualRecording() && cfg.showManualRecordingHud;
+        boolean showAuto = !ReplayRecorder.isManualRecording()
+                && (ReplayRecorder.isInActiveMatch() || MatchLifecycleDetector.getPhase() == MatchLifecycleDetector.Phase.ENDING)
+                && cfg.showAutoRecordingHud;
+        boolean showClip = ReplayRecorder.isClipBufferActive()
+                && !ReplayRecorder.isClipPausedByDisconnect()
+                && cfg.showClipRecordingHud;
+
+        if (showManual) {
+            long sec = ReplayRecorder.getCurrentRecordingDurationMs() / 1000L;
+            String dur = String.format("%02d:%02d", sec / 60L, sec % 60L);
+            runs.add(new TextRun("● MANUAL ", COL_RED, true, false, false));
             runs.add(new TextRun(dur, COL_WHITE, false, false, false));
+            if (showClip) {
+                runs.add(new TextRun(" · CLIP", COL_GRAY, false, false, false));
+            }
             return runs;
         }
-        runs.add(new TextRun("● REC ", COL_RED, true, false, false));
-        runs.add(new TextRun(dur, COL_WHITE, false, false, false));
-        String game = MatchLifecycleDetector.getDetectedGameType();
-        if (game != null && !game.isEmpty()) {
-            runs.add(new TextRun(" · " + game, COL_GRAY, false, false, false));
+        if (showAuto) {
+            long sec = ReplayRecorder.getCurrentRecordingDurationMs() / 1000L;
+            String dur = String.format("%02d:%02d", sec / 60L, sec % 60L);
+            if (MatchLifecycleDetector.getPhase() == MatchLifecycleDetector.Phase.ENDING) {
+                runs.add(new TextRun("● ENDING ", COL_YELLOW, true, false, false));
+                runs.add(new TextRun(dur, COL_WHITE, false, false, false));
+                if (showClip) {
+                    runs.add(new TextRun(" · CLIP", COL_GRAY, false, false, false));
+                }
+                return runs;
+            }
+            runs.add(new TextRun("● REC ", COL_RED, true, false, false));
+            runs.add(new TextRun(dur, COL_WHITE, false, false, false));
+            String game = MatchLifecycleDetector.getDetectedGameType();
+            if (game != null && !game.isEmpty()) {
+                runs.add(new TextRun(" · " + game, COL_GRAY, false, false, false));
+            }
+            if (showClip) {
+                runs.add(new TextRun(" · CLIP", COL_GRAY, false, false, false));
+            }
+            return runs;
+        }
+        if (showClip) {
+            runs.add(new TextRun("● CLIP", COL_GRAY, true, false, false));
         }
         return runs;
     }
@@ -135,13 +168,33 @@ public class RecordingBadgeHud extends TextHud {
         if (!isActivelyVisible()) {
             return "";
         }
-        long sec = ReplayRecorder.getCurrentRecordingDurationMs() / 1000L;
-        String dur = String.format("%02d:%02d", sec / 60L, sec % 60L);
-        if (MatchLifecycleDetector.getPhase() == MatchLifecycleDetector.Phase.ENDING) {
-            return "ENDING " + dur;
+        ReplayPlusConfig cfg = ReplayPlusConfig.INSTANCE;
+        boolean showManual = ReplayRecorder.isManualRecording() && cfg.showManualRecordingHud;
+        boolean showAuto = !ReplayRecorder.isManualRecording()
+                && (ReplayRecorder.isInActiveMatch() || MatchLifecycleDetector.getPhase() == MatchLifecycleDetector.Phase.ENDING)
+                && cfg.showAutoRecordingHud;
+        boolean showClip = ReplayRecorder.isClipBufferActive()
+                && !ReplayRecorder.isClipPausedByDisconnect()
+                && cfg.showClipRecordingHud;
+        String clipSuffix = showClip ? " · CLIP" : "";
+
+        if (showManual) {
+            long sec = ReplayRecorder.getCurrentRecordingDurationMs() / 1000L;
+            return String.format("MANUAL %02d:%02d", sec / 60L, sec % 60L) + clipSuffix;
         }
-        String game = MatchLifecycleDetector.getDetectedGameType();
-        return "REC " + dur + (game != null && !game.isEmpty() ? (" · " + game) : "");
+        if (showAuto) {
+            long sec = ReplayRecorder.getCurrentRecordingDurationMs() / 1000L;
+            String dur = String.format("%02d:%02d", sec / 60L, sec % 60L);
+            if (MatchLifecycleDetector.getPhase() == MatchLifecycleDetector.Phase.ENDING) {
+                return "ENDING " + dur + clipSuffix;
+            }
+            String game = MatchLifecycleDetector.getDetectedGameType();
+            return "REC " + dur + (game != null && !game.isEmpty() ? (" · " + game) : "") + clipSuffix;
+        }
+        if (showClip) {
+            return "CLIP";
+        }
+        return "";
     }
 
     @Override

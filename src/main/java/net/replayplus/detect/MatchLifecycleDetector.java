@@ -7,6 +7,7 @@ import net.replayplus.ReplayPlusMod;
 import net.replayplus.config.ReplayPlusConfig;
 import net.replayplus.play.ReplayPlayer;
 import net.replayplus.record.ReplayRecorder;
+import net.replayplus.storage.ReplayMetadata;
 
 import java.lang.reflect.Method;
 import java.util.List;
@@ -47,6 +48,7 @@ public final class MatchLifecycleDetector {
     private static volatile String detectedGameType = "";
     private static volatile String detectedMode = "";
     private static volatile String detectedMap = "";
+    private static volatile String detectedGameId = "";
     private static volatile String detectedOutcome = "";
     private static volatile long endingDeadlineMs = -1L;
     private static volatile int tickCounter = 0;
@@ -57,11 +59,161 @@ public final class MatchLifecycleDetector {
     private static volatile String modApiMap = "";
     private static volatile boolean postGameLockout = false;
     private static volatile long modApiUpdatedAtNs = 0L;
+    private static volatile long manualNullWorldSinceMs = -1L;
+    private static volatile C_34399650 lockedOutWorld = null;
+    private static volatile String lockedOutGameId = "";
 
     private MatchLifecycleDetector() {}
 
     public static Phase getPhase() {
         return currentPhase;
+    }
+
+    public static synchronized boolean startManualRecording() {
+        if (ReplayPlayer.isPlayingReplay()) {
+            ReplayPlusMod.sendFeedback("§cCannot start manual recording while watching a replay.");
+            return false;
+        }
+        ReplayPlusConfig cfg = ReplayPlusConfig.INSTANCE;
+        if (!cfg.enabled) {
+            ReplayPlusMod.sendFeedback("§cReplayF is disabled in settings.");
+            return false;
+        }
+        Minecraft mc = Minecraft.m_20213497();
+        if (mc == null || mc.f_26407825 == null) {
+            ReplayPlusMod.sendFeedback("§eJoin a world or server first to start manual recording.");
+            return false;
+        }
+        if (ReplayRecorder.isManualRecording()) {
+            return false;
+        }
+
+        boolean hadActiveAutoMatch = (currentPhase == Phase.IN_GAME || currentPhase == Phase.ENDING)
+                || (ReplayRecorder.isInActiveMatch() && !ReplayRecorder.isManualRecording());
+        if (hadActiveAutoMatch) {
+            ReplayMetadata savedAuto = null;
+            if (currentPhase == Phase.IN_GAME || currentPhase == Phase.ENDING) {
+                endingDeadlineMs = -1L;
+                currentPhase = Phase.IDLE;
+                if (cfg.isGameTypeEnabled(detectedGameType)) {
+                    savedAuto = ReplayRecorder.finalizeMatch(detectedGameType, detectedMode, detectedMap, detectedOutcome);
+                } else {
+                    ReplayRecorder.discardCurrent();
+                }
+            } else {
+                savedAuto = ReplayRecorder.finalizeMatch(detectedGameType, detectedMode, detectedMap, detectedOutcome);
+            }
+            if (savedAuto != null) {
+                ReplayPlusMod.sendFeedback("§aSaved active auto-match. Starting manual recording...");
+            }
+        } else if (currentPhase == Phase.ARENA_PREGAME || ReplayRecorder.isBufferingOrRecording()) {
+            ReplayRecorder.discardCurrent();
+        }
+
+        currentPhase = Phase.IDLE;
+        endingDeadlineMs = -1L;
+        postGameLockout = false;
+        manualNullWorldSinceMs = -1L;
+
+        boolean started = ReplayRecorder.beginManualRecording(resolveServerIp());
+        if (started) {
+            ReplayPlusMod.sendFeedback("§c● §fManual recording §aSTARTED §7(cross-world enabled)");
+        } else {
+            ReplayPlusMod.sendFeedback("§cFailed to start manual recording.");
+        }
+        return started;
+    }
+
+    public static synchronized boolean stopManualRecording(boolean notify) {
+        if (!ReplayRecorder.isManualRecording()) {
+            return false;
+        }
+        Minecraft mc = Minecraft.m_20213497();
+        int worlds = ReplayRecorder.getCurrentWorldCount();
+        ReplayMetadata meta = ReplayRecorder.stopManualRecording();
+        currentPhase = Phase.IDLE;
+        endingDeadlineMs = -1L;
+        manualNullWorldSinceMs = -1L;
+        // Prevent auto mode from immediately starting mid-match on the current world/game
+        postGameLockout = true;
+        lockedOutWorld = mc != null ? mc.f_26407825 : null;
+        lockedOutGameId = detectedGameId != null ? detectedGameId : "";
+        if (notify) {
+            if (meta != null) {
+                ReplayPlusMod.sendFeedback("§e■ §fManual recording stopped. Saving §7(" + worlds + " world" + (worlds == 1 ? "" : "s") + ")...");
+            } else {
+                ReplayPlusMod.sendFeedback("§7Manual recording discarded (too short).");
+            }
+        }
+        return meta != null;
+    }
+
+    public static synchronized boolean toggleManualRecording() {
+        if (ReplayRecorder.isManualRecording()) {
+            stopManualRecording(true);
+            return false;
+        }
+        return startManualRecording();
+    }
+
+    public static synchronized boolean forceSaveAndCloseCurrent() {
+        if (ReplayPlayer.isPlayingReplay()) {
+            ReplayPlusMod.sendFeedback("§cCannot save recording while watching a replay.");
+            return false;
+        }
+        if (ReplayRecorder.isManualRecording()) {
+            return stopManualRecording(true);
+        }
+        Minecraft mc = Minecraft.m_20213497();
+        C_34399650 curWorld = mc != null ? mc.f_26407825 : null;
+        if (!ReplayRecorder.isBufferingOrRecording()) {
+            ReplayPlusMod.sendFeedback("§eNo active recording to save.");
+            return false;
+        }
+        if (currentPhase == Phase.ARENA_PREGAME || !ReplayRecorder.isInActiveMatch()) {
+            ReplayRecorder.promoteMatchStart(
+                    !detectedGameType.isEmpty() ? detectedGameType : "Match",
+                    detectedMode,
+                    detectedMap
+            );
+        }
+        ReplayRecorder.updateActiveGameId(detectedGameId);
+        ReplayMetadata meta = ReplayRecorder.finalizeMatch(
+                !detectedGameType.isEmpty() ? detectedGameType : "Match",
+                detectedMode,
+                detectedMap,
+                detectedOutcome,
+                true
+        );
+        endingDeadlineMs = -1L;
+        currentPhase = Phase.IDLE;
+        postGameLockout = true;
+        lockedOutWorld = curWorld;
+        lockedOutGameId = detectedGameId != null ? detectedGameId : "";
+        if (meta != null) {
+            ReplayPlusMod.sendFeedback("§aSaved & closed active recording §7(paused until next game/world).");
+            return true;
+        }
+        ReplayPlusMod.sendFeedback("§eActive recording discarded (too short to save).");
+        return false;
+    }
+
+    public static synchronized void forceClearCurrent() {
+        Minecraft mc = Minecraft.m_20213497();
+        C_34399650 curWorld = mc != null ? mc.f_26407825 : null;
+        boolean hadActive = ReplayRecorder.isBufferingOrRecording() || ReplayRecorder.isManualRecording();
+        ReplayRecorder.discardCurrent();
+        endingDeadlineMs = -1L;
+        manualNullWorldSinceMs = -1L;
+        currentPhase = Phase.IDLE;
+        postGameLockout = true;
+        lockedOutWorld = curWorld;
+        lockedOutGameId = detectedGameId != null ? detectedGameId : "";
+        if (hadActive) {
+            ReplayPlusMod.sendFeedback("§cCleared active recording §7(auto-record stays off for this game).");
+        } else {
+            ReplayPlusMod.sendFeedback("§7No active recording. Auto-record locked out for this game.");
+        }
     }
 
     public static String getDetectedGameType() {
@@ -152,13 +304,57 @@ public final class MatchLifecycleDetector {
         } catch (Throwable ignored) {}
     }
 
+    private static boolean isNetworkDisconnected(Minecraft mc) {
+        if (mc == null) return true;
+        if (mc.m_10057689()) {
+            // Singleplayer integrated server: null world outside server load usually means back to main menu
+            return mc.m_55181026() == null;
+        }
+        return mc.m_55181026() == null
+                || mc.m_55181026().m_35397109() == null
+                || !mc.m_55181026().m_35397109().m_89401393();
+    }
+
     public static void onWorldLoad(C_34399650 newWorld) {
         if (ReplayPlayer.isPlayingReplay()) {
             return;
         }
+        Minecraft mc = Minecraft.m_20213497();
+        ReplayRecorder.onClipWorldLoad(newWorld != null, resolveServerIp(), isNetworkDisconnected(mc));
+        if (ReplayRecorder.isManualRecording()) {
+            if (newWorld == null) {
+                if (isNetworkDisconnected(mc)) {
+                    if (ReplayPlusConfig.INSTANCE.keepManualSessionOnDisconnect) {
+                        ReplayRecorder.pauseManualOnDisconnect();
+                    } else {
+                        stopManualRecording(false);
+                    }
+                    ReplayRecorder.clearCachedJoinPacket();
+                    modApiInLobby = null;
+                    modApiServerType = "";
+                    modApiMode = "";
+                    modApiMap = "";
+                } else {
+                    if (manualNullWorldSinceMs < 0L) {
+                        manualNullWorldSinceMs = System.currentTimeMillis();
+                    }
+                }
+            } else {
+                manualNullWorldSinceMs = -1L;
+                endingDeadlineMs = -1L;
+                postGameLockout = false;
+                lockedOutWorld = null;
+                lockedOutGameId = "";
+                if (ReplayRecorder.isManualPausedOnDisconnect()) {
+                    ReplayRecorder.resumeManualAfterReconnect();
+                } else {
+                    ReplayRecorder.onManualWorldTransition();
+                }
+            }
+            return;
+        }
         if (newWorld == null) {
             finalizeOrDiscardOnLeave();
-            Minecraft mc = Minecraft.m_20213497();
             if (mc == null || mc.m_55181026() == null) {
                 ReplayRecorder.clearCachedJoinPacket();
             }
@@ -166,6 +362,7 @@ public final class MatchLifecycleDetector {
             modApiServerType = "";
             modApiMode = "";
             modApiMap = "";
+            detectedGameId = "";
             return;
         }
         ReplayPlusConfig cfg = ReplayPlusConfig.INSTANCE;
@@ -179,9 +376,12 @@ public final class MatchLifecycleDetector {
         }
 
         postGameLockout = false;
+        lockedOutWorld = null;
+        lockedOutGameId = "";
         detectedGameType = "";
         detectedMode = "";
         detectedMap = "";
+        detectedGameId = "";
         detectedOutcome = "";
         endingDeadlineMs = -1L;
         if ((System.nanoTime() - modApiUpdatedAtNs) > 1_500_000_000L) {
@@ -205,6 +405,33 @@ public final class MatchLifecycleDetector {
         if (mc == null || ReplayPlayer.isPlayingReplay()) {
             return;
         }
+        ReplayPlusConfig cfg = ReplayPlusConfig.INSTANCE;
+        if (ReplayRecorder.isManualRecording()) {
+            if (!cfg.enabled) {
+                stopManualRecording(true);
+                return;
+            }
+            if (mc.f_26407825 == null) {
+                long now = System.currentTimeMillis();
+                if (manualNullWorldSinceMs < 0L) {
+                    manualNullWorldSinceMs = now;
+                }
+                if (isNetworkDisconnected(mc) || (now - manualNullWorldSinceMs) >= 2000L) {
+                    if (cfg.keepManualSessionOnDisconnect) {
+                        ReplayRecorder.pauseManualOnDisconnect();
+                    } else {
+                        stopManualRecording(false);
+                    }
+                    ReplayRecorder.clearCachedJoinPacket();
+                }
+            } else {
+                if (ReplayRecorder.isManualPausedOnDisconnect()) {
+                    ReplayRecorder.resumeManualAfterReconnect();
+                }
+                manualNullWorldSinceMs = -1L;
+            }
+            return;
+        }
         if (mc.f_26407825 == null) {
             if (currentPhase != Phase.IDLE) {
                 finalizeOrDiscardOnLeave();
@@ -212,7 +439,6 @@ public final class MatchLifecycleDetector {
             return;
         }
 
-        ReplayPlusConfig cfg = ReplayPlusConfig.INSTANCE;
         if (!cfg.enabled) {
             if (ReplayRecorder.isBufferingOrRecording()) {
                 ReplayRecorder.discardCurrent();
@@ -239,6 +465,7 @@ public final class MatchLifecycleDetector {
     }
 
     private static void evaluateScoreboardAndModApi(Minecraft mc) {
+        if (ReplayRecorder.isManualRecording()) return;
         C_34399650 world = mc.f_26407825;
         if (world == null) return;
         C_73166169 sb = world.m_63054104();
@@ -250,13 +477,18 @@ public final class MatchLifecycleDetector {
         if (!modApiMode.isEmpty()) detectedMode = modApiMode;
         if (!modApiMap.isEmpty()) detectedMap = modApiMap;
 
-        // Extract Map from scoreboard if ModAPI didn't populate
+        // Extract Map, Mode, and Hypixel server/game ID (e.g. m188W) from scoreboard
         for (String l : lines) {
             if (l.startsWith("Map:")) {
                 detectedMap = l.substring(4).trim();
             } else if (l.startsWith("Mode:")) {
                 detectedMode = l.substring(5).trim();
             }
+        }
+        String sbGameId = ScoreboardHelper.extractHypixelGameId(lines);
+        if (!sbGameId.isEmpty()) {
+            detectedGameId = sbGameId;
+            ReplayRecorder.updateActiveGameId(sbGameId);
         }
 
         boolean isLobby = Boolean.TRUE.equals(modApiInLobby) || ScoreboardHelper.looksLikeLobby(title, lines);
@@ -271,6 +503,8 @@ public final class MatchLifecycleDetector {
                 ReplayRecorder.discardCurrent();
             }
             postGameLockout = false;
+            lockedOutWorld = null;
+            lockedOutGameId = "";
             currentPhase = Phase.LOBBY;
             return;
         }
@@ -290,11 +524,13 @@ public final class MatchLifecycleDetector {
             }
         }
 
-        if (hasWaiting) {
-            // New pre-game queue in the same world clears previous match lockout
+        boolean explicitlyLockedSameGame = (lockedOutWorld != null && lockedOutWorld == world)
+                || (!lockedOutGameId.isEmpty() && lockedOutGameId.equalsIgnoreCase(detectedGameId));
+        if (hasWaiting && !explicitlyLockedSameGame) {
+            // New pre-game queue in the same world clears previous match lockout unless explicitly locked
             postGameLockout = false;
         }
-        if (postGameLockout) {
+        if (postGameLockout || explicitlyLockedSameGame) {
             return;
         }
 
@@ -319,7 +555,8 @@ public final class MatchLifecycleDetector {
     }
 
     public static void onChatMessage(String unformattedText) {
-        if (ReplayPlayer.isPlayingReplay() || unformattedText == null || unformattedText.isEmpty()) {
+        if (ReplayPlayer.isPlayingReplay() || ReplayRecorder.isManualRecording()
+                || unformattedText == null || unformattedText.isEmpty()) {
             return;
         }
         ReplayPlusConfig cfg = ReplayPlusConfig.INSTANCE;
@@ -350,7 +587,8 @@ public final class MatchLifecycleDetector {
     }
 
     public static void onTitleMessage(String unformattedTitle) {
-        if (ReplayPlayer.isPlayingReplay() || unformattedTitle == null || unformattedTitle.isEmpty()) {
+        if (ReplayPlayer.isPlayingReplay() || ReplayRecorder.isManualRecording()
+                || unformattedTitle == null || unformattedTitle.isEmpty()) {
             return;
         }
         ReplayPlusConfig cfg = ReplayPlusConfig.INSTANCE;
@@ -364,6 +602,19 @@ public final class MatchLifecycleDetector {
         }
     }
 
+    private static void refreshDetectedGameIdFromScoreboard() {
+        try {
+            Minecraft mc = Minecraft.m_20213497();
+            if (mc == null || mc.f_26407825 == null) return;
+            C_73166169 sb = mc.f_26407825.m_63054104();
+            if (sb == null) return;
+            String sbGameId = ScoreboardHelper.extractHypixelGameId(ScoreboardHelper.extractSidebarLines(sb));
+            if (!sbGameId.isEmpty()) {
+                detectedGameId = sbGameId;
+            }
+        } catch (Throwable ignored) {}
+    }
+
     private static void promoteToInGame() {
         if (currentPhase == Phase.IN_GAME || currentPhase == Phase.ENDING) return;
         if (!ReplayPlusConfig.INSTANCE.isGameTypeEnabled(detectedGameType)) {
@@ -372,7 +623,9 @@ public final class MatchLifecycleDetector {
             postGameLockout = true;
             return;
         }
+        refreshDetectedGameIdFromScoreboard();
         currentPhase = Phase.IN_GAME;
+        ReplayRecorder.updateActiveGameId(detectedGameId);
         ReplayRecorder.promoteMatchStart(
                 !detectedGameType.isEmpty() ? detectedGameType : "Match",
                 detectedMode,
@@ -396,6 +649,12 @@ public final class MatchLifecycleDetector {
         postGameLockout = true;
         if (prev == Phase.IN_GAME || prev == Phase.ENDING) {
             if (ReplayPlusConfig.INSTANCE.isGameTypeEnabled(detectedGameType)) {
+                if (detectedGameId.isEmpty()) {
+                    refreshDetectedGameIdFromScoreboard();
+                }
+                if (!detectedGameId.isEmpty()) {
+                    ReplayRecorder.updateActiveGameId(detectedGameId);
+                }
                 ReplayRecorder.finalizeMatch(detectedGameType, detectedMode, detectedMap, detectedOutcome);
             } else {
                 ReplayRecorder.discardCurrent();
@@ -403,6 +662,16 @@ public final class MatchLifecycleDetector {
         } else {
             ReplayRecorder.discardCurrent();
         }
+    }
+
+    public static synchronized void onPlaybackStarting() {
+        if (ReplayRecorder.isManualRecording()) {
+            stopManualRecording(false);
+        } else {
+            finalizeOrDiscardOnLeave();
+        }
+        ReplayRecorder.pauseClipOnDisconnect();
+        ReplayRecorder.clearCachedJoinPacket();
     }
 
     private static void finalizeOrDiscardOnLeave() {

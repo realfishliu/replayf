@@ -33,6 +33,9 @@ public class ReplayPlusMod implements ClientModInitializer {
     private static volatile boolean startupBackupChecked = false;
     public static volatile boolean pendingOpenManager = false;
     public static volatile boolean pendingOpenFilters = false;
+    private static volatile boolean pendingManualToggle = false;
+    private static volatile boolean pendingClipSave = false;
+    private static volatile int pendingClipMinutes = -1;
 
     private static volatile ReplayMetadata pendingPlayMeta = null;
     private static volatile C_85740840 pendingPlayParent = null;
@@ -56,10 +59,13 @@ public class ReplayPlusMod implements ClientModInitializer {
                 if (ReplayPlayer.isPlayingReplay()) {
                     ReplayPlayer.stopPlayback(false);
                 }
-                if (ReplayRecorder.isBufferingOrRecording()) {
+                if (ReplayRecorder.isManualRecording()) {
+                    MatchLifecycleDetector.stopManualRecording(false);
+                } else if (ReplayRecorder.isBufferingOrRecording()) {
                     ReplayRecorder.discardCurrent();
                 }
                 ReplayRecorder.awaitPendingFinalize(8000L);
+                ReplayRecorder.clearClipBuffer();
                 RenderFilterManager.save();
                 ReplayPlusConfig.INSTANCE.save();
             } catch (Throwable ignored) {}
@@ -103,6 +109,20 @@ public class ReplayPlusMod implements ClientModInitializer {
         }
     }
 
+    public static void requestManualToggle() {
+        pendingManualToggle = true;
+    }
+
+    public static void requestClipSave() {
+        pendingClipMinutes = -1;
+        pendingClipSave = true;
+    }
+
+    public static void requestClipSave(int minutes) {
+        pendingClipMinutes = minutes;
+        pendingClipSave = true;
+    }
+
     public static void sendFeedback(String msg) {
         if (msg == null) return;
         pendingChatComponents.add(new C_69136080("§b[ReplayF] §f" + msg));
@@ -111,13 +131,15 @@ public class ReplayPlusMod implements ClientModInitializer {
     public static void notifyMatchSaved(ReplayMetadata meta) {
         if (meta == null || !ReplayPlusConfig.INSTANCE.notifyMatchSaved) return;
         String displayTitle = meta.getDisplayTitle();
+        String manualTag = meta.manual ? "§c[Manual] §f" : "";
+        String worldTag = meta.worldCount > 1 ? (" §8· §b" + meta.worldCount + " Worlds") : "";
         pendingNotifications.add(new String[]{
-                "ReplayF Match Saved",
+                meta.manual ? "ReplayF Manual Saved" : "ReplayF Match Saved",
                 displayTitle + " (" + meta.getFormattedDuration() + ")"
         });
 
-        C_69136080 root = new C_69136080("§b[ReplayF] §aRecorded: §f" + displayTitle
-                + " §7(" + meta.getFormattedDuration() + ") ");
+        C_69136080 root = new C_69136080("§b[ReplayF] §aRecorded: " + manualTag + "§f" + displayTitle
+                + " §7(" + meta.getFormattedDuration() + worldTag + "§7) ");
         root.m_17670681(clickableTag("§a§l[▶ Play]", "/rpf play " + meta.fileName));
         root.m_17670681(new C_69136080(" "));
         root.m_17670681(clickableTag("§e[Manage / Filters]", "/rpf gui"));
@@ -143,6 +165,26 @@ public class ReplayPlusMod implements ClientModInitializer {
         }
 
         ReplayRecorder.rotatePregameIfNeeded();
+        ReplayRecorder.tickSegmentedSnapshots(mc);
+        if (pendingManualToggle) {
+            pendingManualToggle = false;
+            MatchLifecycleDetector.toggleManualRecording();
+        }
+        if (pendingClipSave) {
+            pendingClipSave = false;
+            int mins = pendingClipMinutes;
+            pendingClipMinutes = -1;
+            if (!ReplayPlusConfig.INSTANCE.enableClipBuffer && !ReplayRecorder.isClipBufferActive()) {
+                sendFeedback("§eEnable Time-Window Buffer in OneConfig (or /rpf clipbuffer on) first.");
+            } else {
+                ReplayMetadata clipMeta = ReplayRecorder.saveTimeWindowReplay(mins);
+                if (clipMeta != null) {
+                    sendFeedback("§aSaving §f" + clipMeta.mode + " §atime-window clip...");
+                } else {
+                    sendFeedback("§eTime-window clip buffer is empty right now.");
+                }
+            }
+        }
 
         while (!pendingNotifications.isEmpty()) {
             String[] notif = pendingNotifications.poll();
@@ -187,6 +229,8 @@ public class ReplayPlusMod implements ClientModInitializer {
                 return;
             }
 
+            net.replayplus.detect.MatchLifecycleDetector.onPlaybackStarting();
+
             // Disconnect safely if currently connected to a live server before starting offline replay
             if (!ReplayPlayer.isPlayingReplay() && mc.m_55181026() != null) {
                 try {
@@ -221,13 +265,48 @@ public class ReplayPlusMod implements ClientModInitializer {
                     : ReplayRecorder.getLastFinishedReplay();
             if (target == null) {
                 java.util.List<ReplayMetadata> all = ReplayStorage.listReplays();
-                if (!all.isEmpty()) target = all.get(0);
+                if (!all.isEmpty()) {
+                    target = all.get(0);
+                } else {
+                    java.util.List<ReplayMetadata> favs = ReplayStorage.listFavorites();
+                    if (!favs.isEmpty()) target = favs.get(0);
+                }
             }
             if (target != null) {
                 requestPlay(target, null);
             } else {
                 sendFeedback("§cNo replay found to play.");
             }
+        } else if ("record".equals(sub) || "manual".equals(sub)) {
+            MatchLifecycleDetector.toggleManualRecording();
+        } else if ("start".equals(sub)) {
+            MatchLifecycleDetector.startManualRecording();
+        } else if ("stop".equals(sub)) {
+            if (ReplayPlayer.isPlayingReplay()) {
+                ReplayPlayer.stopPlayback(true);
+            } else {
+                MatchLifecycleDetector.stopManualRecording(true);
+            }
+        } else if ("save".equals(sub) || "forcesave".equals(sub) || "saveclose".equals(sub)) {
+            MatchLifecycleDetector.forceSaveAndCloseCurrent();
+        } else if ("clear".equals(sub) || "forceclear".equals(sub) || "discard".equals(sub)) {
+            MatchLifecycleDetector.forceClearCurrent();
+        } else if ("clip".equals(sub) || "saveclip".equals(sub)) {
+            int mins = -1;
+            if (parts.length > 2) {
+                try {
+                    mins = Integer.parseInt(parts[2]);
+                } catch (NumberFormatException ignored) {}
+            }
+            requestClipSave(mins);
+        } else if ("clipbuffer".equals(sub)) {
+            boolean next = parts.length > 2
+                    ? ("on".equalsIgnoreCase(parts[2]) || "true".equalsIgnoreCase(parts[2]))
+                    : !ReplayPlusConfig.INSTANCE.enableClipBuffer;
+            ReplayPlusConfig.INSTANCE.enableClipBuffer = next;
+            ReplayPlusConfig.INSTANCE.scheduleSave();
+            if (!next) ReplayRecorder.clearClipBuffer();
+            sendFeedback("§bTime-Window Buffer: " + (next ? "§aENABLED §7(" + Math.round(ReplayPlusConfig.INSTANCE.clipWindowMinutes) + "m)" : "§cDISABLED"));
         } else if ("link".equals(sub) || "import".equals(sub)) {
             pendingImportLinkUrl = parts.length > 2 ? parts[2] : "";
             openManagerScreen();

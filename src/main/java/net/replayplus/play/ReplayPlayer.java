@@ -14,6 +14,7 @@ import net.replayplus.compat.OneClientHudBridge;
 import net.replayplus.config.ReplayPlusConfig;
 import net.replayplus.gui.ReplayControlOverlay;
 import net.replayplus.mixin.accessor.IAccessorEntityLivingBase;
+import net.replayplus.mixin.accessor.IAccessorEntityOtherPlayerMP;
 import net.replayplus.mixin.accessor.IAccessorEntityPlayer;
 import net.replayplus.mixin.accessor.IAccessorKeyBinding;
 import net.replayplus.mixin.accessor.IAccessorMinecraft;
@@ -22,6 +23,7 @@ import net.replayplus.mixin.accessor.IAccessorNetworkManager;
 import net.replayplus.mixin.accessor.IAccessorPacketEntity;
 import net.replayplus.mixin.accessor.IAccessorPotionEffect;
 import net.replayplus.mixin.accessor.IAccessorS38PacketPlayerListItem;
+import net.replayplus.mixin.accessor.IAccessorWorldClient;
 import net.replayplus.play.ReplayTimeline;
 import net.replayplus.record.ReplayFormat;
 import net.replayplus.storage.ReplayMetadata;
@@ -62,11 +64,13 @@ public final class ReplayPlayer {
     private static long clockNs = 0L;
     private static long lastWallNs = 0L;
     private static long lastSyncedWorldTick = -1L;
+    private static long lastPotionSyncTick = -1L;
     private static int packetCursor = 0;
     private static int frameCursor = 0;
     private static int clientChatCursor = 0;
     private static int clientSoundCursor = 0;
     private static int guiActionCursor = 0;
+    private static long activeKeyframeAllowedNs = -1L;
 
     private static int lastAppliedRecordedTpv = -1;
     private static int viewerTpvOverride = -1;
@@ -89,6 +93,7 @@ public final class ReplayPlayer {
     private static final Map<UUID, GameProfile> knownProfilesByUuid = new HashMap<>();
     private static final Set<UUID> activeTabUuids = new HashSet<>();
     private static final Map<Integer, Map<Integer, C_88708284>> pendingEquipmentByEntityId = new HashMap<>();
+    private static final Map<Integer, Long> entityDiedAtNs = new HashMap<>();
     private static long lastKeepAlivePulseMs = 0L;
 
     private ReplayPlayer() {}
@@ -219,14 +224,20 @@ public final class ReplayPlayer {
                 return false;
             }
             if (loaded.packets.isEmpty()) {
+                try { loaded.close(); } catch (Throwable ignored) {}
                 ReplayPlusMod.sendFeedback("§cReplay file contains no valid packet data.");
                 return false;
             }
 
             Minecraft mc = Minecraft.m_20213497();
-            if (mc == null) return false;
+            if (mc == null) {
+                try { loaded.close(); } catch (Throwable ignored) {}
+                return false;
+            }
 
             System.out.println("[ReplayF] Starting playback: " + meta.fileName + " (v" + loaded.formatVersion
+                    + ", segs=" + loaded.getSegmentCount()
+                    + ", worlds=" + loaded.worldCount
                     + ", sounds=" + loaded.clientSounds.size() + ", guiActions=" + loaded.guiActions.size() + ")");
             ExternalModFilterBridge.backupUserStates();
             currentMeta = meta;
@@ -243,7 +254,9 @@ public final class ReplayPlayer {
             mc.m_52715402(null);
             long originNs = loaded.matchStartRelNs > 0L ? loaded.matchStartRelNs : 0L;
             fastForwardTo(mc, originNs, true);
+            settleEntitiesAfterSeek(mc, originNs, originNs > 250_000_000L);
             lastSyncedWorldTick = clockNs / NS_PER_TICK;
+            lastPotionSyncTick = lastSyncedWorldTick;
             enforceGuiStateAfterSeek(mc);
             refreshRenderFiltersNow();
             if (mc.f_48619021 != null && originNs > 0L) {
@@ -278,8 +291,10 @@ public final class ReplayPlayer {
         clientChatCursor = 0;
         clientSoundCursor = 0;
         guiActionCursor = 0;
+        activeKeyframeAllowedNs = -1L;
         clockNs = 0L;
         lastSyncedWorldTick = -1L;
+        lastPotionSyncTick = -1L;
         lastAppliedRecordedTpv = -1;
         viewerTpvOverride = -1;
         serverContainerOpen = false;
@@ -295,16 +310,9 @@ public final class ReplayPlayer {
         knownProfilesByUuid.clear();
         activeTabUuids.clear();
         pendingEquipmentByEntityId.clear();
+        entityDiedAtNs.clear();
         lastKeepAlivePulseMs = 0L;
-        timelineHasSpawnPlayer = false;
-        if (timeline != null) {
-            for (ReplayTimeline.PacketEvent pe : timeline.packets) {
-                if (pe.packetId == 12) {
-                    timelineHasSpawnPlayer = true;
-                    break;
-                }
-            }
-        }
+        timelineHasSpawnPlayer = timeline != null && timeline.hasPacketId(12);
 
         replayNetMgr = new C_05587068(C_35369014.f_38007858); // CLIENTBOUND
         if (replayChannel != null) {
@@ -338,11 +346,8 @@ public final class ReplayPlayer {
     private static void ensureWorldBootstrappedIfMissingJoin(Minecraft mc) {
         if (timeline == null || replayNetHandler == null) return;
         long checkLimitNs = Math.max(timeline.matchStartRelNs, 2_000_000_000L);
-        for (ReplayTimeline.PacketEvent pe : timeline.packets) {
-            if (pe.relTimeNs > checkLimitNs) break;
-            if (pe.packetId == 1) {
-                return;
-            }
+        if (timeline.hasPacketIdBefore(1, checkLimitNs)) {
+            return;
         }
         internalWorldChange = true;
         try {
@@ -382,17 +387,44 @@ public final class ReplayPlayer {
         if (clampedNs < timeline.durationNs) {
             autoOpenedEndMenuForTimeline = null;
         }
-        if (backwards) {
-            resetWorldAndNetwork(mc);
-            fastForwardTo(mc, clampedNs, true);
-        } else {
-            if (mc.f_70816363 instanceof C_67960412 || mc.f_70816363 instanceof C_87711245 || mc.f_70816363 instanceof C_63704535) {
-                closeReplayScreenSafely(mc);
+        boolean jumpedToSegment = false;
+        if (timeline.isSegmented()) {
+            int curSegIdx = timeline.findSegmentIndexForNs(prevClockNs);
+            int targetSegIdx = timeline.findSegmentIndexForNs(clampedNs);
+            ReplayTimeline.SegmentMeta targetSeg = timeline.getSegmentMeta(targetSegIdx);
+            boolean forwardFarJump = !backwards && targetSegIdx > curSegIdx
+                    && ((targetSegIdx - curSegIdx) >= 2 || (clampedNs - prevClockNs) > 30_000_000_000L);
+            if (targetSeg != null && (backwards || forwardFarJump)) {
+                ReplayTimeline.SegmentMeta anchorSeg = null;
+                for (int si = targetSegIdx; si >= 0; si--) {
+                    ReplayTimeline.SegmentMeta cand = timeline.getSegmentMeta(si);
+                    if (cand != null && cand.keyframeStart && (cand.hasJoinGame || si == 0)) {
+                        anchorSeg = cand;
+                        break;
+                    }
+                }
+                if (anchorSeg != null && (backwards || anchorSeg.index > curSegIdx || anchorSeg.startNs > prevClockNs)) {
+                    jumpedToSegment = true;
+                    resetWorldAndNetwork(mc);
+                    jumpCursorsToSegment(anchorSeg);
+                    fastForwardTo(mc, clampedNs, true);
+                }
             }
-            serverContainerOpen = false;
-            containerSawActiveFrame = false;
-            fastForwardTo(mc, clampedNs, true);
         }
+        if (!jumpedToSegment) {
+            if (backwards) {
+                resetWorldAndNetwork(mc);
+                fastForwardTo(mc, clampedNs, true);
+            } else {
+                if (mc.f_70816363 instanceof C_67960412 || mc.f_70816363 instanceof C_87711245 || mc.f_70816363 instanceof C_63704535) {
+                    closeReplayScreenSafely(mc);
+                }
+                serverContainerOpen = false;
+                containerSawActiveFrame = false;
+                fastForwardTo(mc, clampedNs, true);
+            }
+        }
+        timeline.preloadNextSegmentIfNeeded(clockNs);
 
         // Clean any transient screens that opened mid-seek if target timestamp has no screen open
         enforceGuiStateAfterSeek(mc);
@@ -403,24 +435,213 @@ public final class ReplayPlayer {
             if (mc.f_28396371 != null) {
                 mc.m_07664876(mc.f_28396371);
             }
-            if (backwards || Math.abs(clampedNs - prevClockNs) > 1_000_000_000L) {
-                allowReplayWorldTick = true;
-                try {
-                    mc.f_26407825.m_57128635();
-                    mc.f_26407825.m_77531466();
-                } catch (Throwable ignored) {
-                } finally {
-                    allowReplayWorldTick = false;
-                }
-                if (mc.f_48619021 != null) {
+            if (backwards || jumpedToSegment || Math.abs(clampedNs - prevClockNs) > 250_000_000L) {
+                settleEntitiesAfterSeek(mc, clampedNs, true);
+                if (mc.f_48619021 != null && (backwards || jumpedToSegment || Math.abs(clampedNs - prevClockNs) > 1_000_000_000L)) {
                     try {
                         mc.f_48619021.m_12518137(); // RenderGlobal.loadRenderers() -> ArgentumWorldRenderer.reload()
                     } catch (Throwable ignored) {}
                 }
+            } else {
+                drainWorldEntitySpawnQueue(mc.f_26407825);
+                purgeDeadEntitiesAtSeekTarget(mc, clampedNs, false);
             }
         }
         lastSyncedWorldTick = clockNs / NS_PER_TICK;
+        lastPotionSyncTick = lastSyncedWorldTick;
         lastWallNs = System.nanoTime();
+    }
+
+    private static void drainWorldEntitySpawnQueue(C_34399650 wc) {
+        if (wc == null) return;
+        try {
+            if (wc instanceof IAccessorWorldClient) {
+                IAccessorWorldClient acc = (IAccessorWorldClient) wc;
+                Set<C_42232651> sq = acc.getEntitySpawnQueue();
+                if (sq != null && !sq.isEmpty()) {
+                    for (C_42232651 ent : new ArrayList<>(sq)) {
+                        if (ent == null || ent.f_42219270) {
+                            sq.remove(ent);
+                            continue;
+                        }
+                        if (!wc.m_09670988(ent)) {
+                            // Force-spawn entities sitting near unloaded/border chunks so seek does not leave them invisible
+                            ent.f_01494961 = true;
+                            if (wc.m_09670988(ent)) {
+                                sq.remove(ent);
+                            }
+                        } else {
+                            sq.remove(ent);
+                        }
+                    }
+                }
+                Set<C_42232651> allList = acc.getEntityList();
+                C_44627882 cp = wc.m_42764957();
+                if (allList != null && wc.f_97717459 != null && cp != null) {
+                    for (C_42232651 ent : new ArrayList<>(allList)) {
+                        if (ent != null && !(ent instanceof C_57778754)
+                                && !ent.f_42219270 && wc.m_99124674(ent.m_27036738()) == ent
+                                && !wc.f_97717459.contains(ent)) {
+                            int ecx = (int) Math.floor(ent.f_78826675 / 16.0);
+                            int ecz = (int) Math.floor(ent.f_97691941 / 16.0);
+                            C_14917579 c = cp.m_63148559(ecx, ecz);
+                            if (c != null && !(c instanceof C_93318205) && c.m_78175674()) {
+                                ent.f_01494961 = true;
+                                wc.m_09670988(ent);
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private static void snapEntityToLatestTarget(C_34399650 wc, C_42232651 ent) {
+        if (wc == null || ent == null || ent.f_42219270) return;
+        if (ent instanceof IAccessorEntityOtherPlayerMP) {
+            IAccessorEntityOtherPlayerMP mp = (IAccessorEntityOtherPlayerMP) ent;
+            if (mp.getOtherPlayerMPPosRotationIncrements() > 0) {
+                double tx = mp.getOtherPlayerMPX();
+                double ty = mp.getOtherPlayerMPY();
+                double tz = mp.getOtherPlayerMPZ();
+                ent.m_70517412(tx, ty, tz);
+                ent.f_80130373 = ent.f_74900774 = (float) mp.getOtherPlayerMPYaw();
+                ent.f_03549461 = ent.f_45219594 = (float) mp.getOtherPlayerMPPitch();
+                ent.f_59999765 = ent.f_09368719 = tx;
+                ent.f_90348373 = ent.f_93723721 = ty;
+                ent.f_88346412 = ent.f_84066837 = tz;
+                mp.setOtherPlayerMPPosRotationIncrements(0);
+            }
+        } else if (ent instanceof IAccessorEntityLivingBase) {
+            IAccessorEntityLivingBase lb = (IAccessorEntityLivingBase) ent;
+            if (lb.getNewPosRotationIncrements() > 0) {
+                double tx = lb.getNewPosX();
+                double ty = lb.getNewPosY();
+                double tz = lb.getNewPosZ();
+                ent.m_70517412(tx, ty, tz);
+                ent.f_80130373 = ent.f_74900774 = (float) lb.getNewRotationYaw();
+                ent.f_03549461 = ent.f_45219594 = (float) lb.getNewRotationPitch();
+                ent.f_59999765 = ent.f_09368719 = tx;
+                ent.f_90348373 = ent.f_93723721 = ty;
+                ent.f_88346412 = ent.f_84066837 = tz;
+                lb.setNewPosRotationIncrements(0);
+            }
+        }
+        if (!(ent instanceof IAccessorEntityOtherPlayerMP) && ent instanceof C_74425583
+                && (ent.f_16319839 != 0 || ent.f_59722398 != 0 || ent.f_79826809 != 0)) {
+            double sx = ent.f_16319839 / 32.0;
+            double sy = ent.f_59722398 / 32.0;
+            double sz = ent.f_79826809 / 32.0;
+            double dx = sx - ent.f_78826675;
+            double dy = sy - ent.f_31030949;
+            double dz = sz - ent.f_97691941;
+            if (dx * dx + dy * dy + dz * dz > 0.04) {
+                ent.m_70517412(sx, sy, sz);
+                ent.f_59999765 = ent.f_09368719 = sx;
+                ent.f_90348373 = ent.f_93723721 = sy;
+                ent.f_88346412 = ent.f_84066837 = sz;
+            }
+        }
+        try {
+            wc.m_15238577(ent, false);
+        } catch (Throwable ignored) {}
+    }
+
+    private static void removeIdentityFromCollection(Collection<?> col, Object target) {
+        if (col == null || target == null) return;
+        Iterator<?> it = col.iterator();
+        while (it.hasNext()) {
+            if (it.next() == target) {
+                it.remove();
+            }
+        }
+    }
+
+    /**
+     * Removes an entity from world/chunk lists without colliding with a newer entity that reused the same entityId
+     * (Entity.equals compares entityId in MC 1.8.9).
+     */
+    private static void detachEntitySafely(C_34399650 wc, Minecraft mc, C_42232651 ent, boolean clearDiedAt) {
+        if (wc == null || ent == null) return;
+        if (mc != null && ent == mc.f_28396371) return;
+        int eid = ent.m_27036738();
+        C_42232651 liveById = wc.m_99124674(eid);
+        try {
+            if (liveById == ent || liveById == null) {
+                if (liveById == ent) {
+                    wc.m_89704395(eid);
+                }
+                wc.m_31627685(ent);
+                if (wc instanceof IAccessorWorldClient) {
+                    Set<C_42232651> sq = ((IAccessorWorldClient) wc).getEntitySpawnQueue();
+                    removeIdentityFromCollection(sq, ent);
+                }
+                if (clearDiedAt) {
+                    entityDiedAtNs.remove(eid);
+                }
+            } else {
+                // Superseded stale instance: never call removeEntityFromWorld(eid) or equals()-based List.remove(ent),
+                // otherwise Entity.equals(entityId) would remove the newer live entity!
+                ent.m_96197347();
+                removeIdentityFromCollection(wc.f_97717459, ent);
+                removeIdentityFromCollection(wc.f_51003174, ent);
+                if (wc instanceof IAccessorWorldClient) {
+                    IAccessorWorldClient acc = (IAccessorWorldClient) wc;
+                    removeIdentityFromCollection(acc.getEntitySpawnQueue(), ent);
+                }
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private static void purgeDeadEntitiesAtSeekTarget(Minecraft mc, long targetNs, boolean bigSeek) {
+        if (mc == null || mc.f_26407825 == null || mc.f_26407825.f_97717459 == null) return;
+        C_34399650 wc = mc.f_26407825;
+        for (C_42232651 ent : new ArrayList<>(wc.f_97717459)) {
+            if (ent == null || ent == mc.f_28396371) continue;
+            int eid = ent.m_27036738();
+            C_42232651 liveById = wc.m_99124674(eid);
+            boolean shouldRemove = ent.f_42219270 || (liveById != ent);
+            if (!shouldRemove && ent instanceof C_74425583) {
+                C_74425583 lb = (C_74425583) ent;
+                Long diedAt = entityDiedAtNs.get(eid);
+                // f_74213954 is EntityLivingBase.deathTime (0..20), NOT f_64952793 (maxHurtResistantTime = 20)
+                if (lb.f_74213954 >= 19
+                        || (diedAt != null && (targetNs - diedAt) >= 1_000_000_000L)
+                        || (bigSeek && (lb.f_74213954 > 0 || lb.m_09697920() <= 0.0f))) {
+                    shouldRemove = true;
+                }
+            }
+            if (shouldRemove) {
+                detachEntitySafely(wc, mc, ent, liveById == ent || liveById == null);
+            }
+        }
+    }
+
+    private static void settleEntitiesAfterSeek(Minecraft mc, long targetNs, boolean bigSeek) {
+        if (mc == null || mc.f_26407825 == null) return;
+        C_34399650 wc = mc.f_26407825;
+        drainWorldEntitySpawnQueue(wc);
+        purgeDeadEntitiesAtSeekTarget(mc, targetNs, bigSeek);
+
+        if (wc.f_97717459 != null) {
+            for (C_42232651 ent : new ArrayList<>(wc.f_97717459)) {
+                if (ent == null || ent == mc.f_28396371 || ent.f_42219270) continue;
+                snapEntityToLatestTarget(wc, ent);
+            }
+        }
+    }
+
+    private static void jumpCursorsToSegment(ReplayTimeline.SegmentMeta seg) {
+        if (seg == null || timeline == null) return;
+        packetCursor = Math.max(0, Math.min(timeline.packets.size(), seg.packetStart));
+        frameCursor = Math.max(0, Math.min(timeline.frames.size(), seg.frameStart));
+        clientChatCursor = Math.max(0, Math.min(timeline.clientChats.size(), seg.chatStart));
+        clientSoundCursor = Math.max(0, Math.min(timeline.clientSounds.size(), seg.soundStart));
+        guiActionCursor = Math.max(0, Math.min(timeline.guiActions.size(), seg.guiStart));
+        activeKeyframeAllowedNs = Math.max(0L, seg.startNs);
+        clockNs = Math.max(0L, seg.startNs);
+        lastSyncedWorldTick = clockNs / NS_PER_TICK;
+        lastPotionSyncTick = lastSyncedWorldTick;
     }
 
     private static boolean isInventoryFrame(ReplayTimeline.FrameEvent f) {
@@ -454,20 +675,91 @@ public final class ReplayPlayer {
         boolean bigJump = (targetNs - startNs) > 250_000_000L;
         clockNs = targetNs;
 
+        // During a big seek jump, interleave world ticks over the trailing 3 seconds before targetNs
+        // so projectiles, drops, mobs, and remote players stay synchronized with their movement packets.
+        long seekTickWindowStartNs = suppressSounds && bigJump
+                ? Math.max(startNs, targetNs - 3_000_000_000L)
+                : Long.MAX_VALUE;
+        long nextSeekTick = seekTickWindowStartNs < Long.MAX_VALUE
+                ? (seekTickWindowStartNs / NS_PER_TICK)
+                : -1L;
+        boolean seekWindowEntered = false;
+
         // Interleave packets and client windowClicks up to targetNs
         while (true) {
-            boolean hasPkt = packetCursor < timeline.packets.size() && timeline.packets.get(packetCursor).relTimeNs <= targetNs;
+            boolean hasPkt = packetCursor < timeline.packets.size() && timeline.getPacketRelTimeNs(packetCursor) <= targetNs;
             boolean hasGui = guiActionCursor < timeline.guiActions.size() && timeline.guiActions.get(guiActionCursor).relTimeNs <= targetNs;
             if (!hasPkt && !hasGui) break;
 
-            if (hasPkt && (!hasGui || timeline.packets.get(packetCursor).relTimeNs <= timeline.guiActions.get(guiActionCursor).relTimeNs)) {
+            long nextEvNs = hasPkt
+                    ? (hasGui ? Math.min(timeline.getPacketRelTimeNs(packetCursor), timeline.guiActions.get(guiActionCursor).relTimeNs)
+                              : timeline.getPacketRelTimeNs(packetCursor))
+                    : timeline.guiActions.get(guiActionCursor).relTimeNs;
+
+            if (activeKeyframeAllowedNs >= 0L && nextEvNs > activeKeyframeAllowedNs + 50_000_000L) {
+                activeKeyframeAllowedNs = -1L;
+            }
+
+            if (nextEvNs >= seekTickWindowStartNs && mc.f_26407825 != null) {
+                if (!seekWindowEntered) {
+                    seekWindowEntered = true;
+                    purgeDeadEntitiesAtSeekTarget(mc, nextEvNs, true);
+                    drainWorldEntitySpawnQueue(mc.f_26407825);
+                    // Flush prior coarse movement interpolation right before entering the exact lockstep tail window
+                    allowReplayWorldTick = true;
+                    try {
+                        for (int settle = 0; settle < 3; settle++) {
+                            mc.f_26407825.m_57128635();
+                        }
+                        mc.f_26407825.m_77531466();
+                    } catch (Throwable ignored) {
+                    } finally {
+                        allowReplayWorldTick = false;
+                    }
+                    nextSeekTick = nextEvNs / NS_PER_TICK;
+                }
+                long evTick = nextEvNs / NS_PER_TICK;
+                if (evTick > nextSeekTick) {
+                    int ticksToRun = (int) Math.min(evTick - nextSeekTick, 65L);
+                    lastSyncedWorldTick = nextSeekTick + ticksToRun;
+                    if (ticksToRun > 0) {
+                        allowReplayWorldTick = true;
+                        try {
+                            for (int t = 0; t < ticksToRun; t++) {
+                                mc.f_26407825.m_57128635();
+                                mc.f_26407825.m_77531466();
+                            }
+                        } catch (Throwable ignored) {
+                        } finally {
+                            allowReplayWorldTick = false;
+                        }
+                    }
+                    nextSeekTick = evTick;
+                }
+            }
+
+            if (hasPkt && (!hasGui || timeline.getPacketRelTimeNs(packetCursor) <= timeline.guiActions.get(guiActionCursor).relTimeNs)) {
                 ReplayTimeline.PacketEvent pe = timeline.packets.get(packetCursor++);
-                dispatchPacket(pe, suppressSounds);
+                if (pe.keyframeOnly && (activeKeyframeAllowedNs < 0L
+                        || pe.relTimeNs < activeKeyframeAllowedNs
+                        || pe.relTimeNs > activeKeyframeAllowedNs + 50_000_000L)) {
+                    continue;
+                }
+                if (bigJump && (pe.packetId == 29 || pe.packetId == 30) && lastPotionSyncTick >= 0L) {
+                    long pktTick = pe.relTimeNs / NS_PER_TICK;
+                    if (pktTick > lastPotionSyncTick) {
+                        int gap = (int) Math.min(pktTick - lastPotionSyncTick, 120_000L);
+                        advanceLivingPotionEffects(mc.f_28396371, gap);
+                        lastPotionSyncTick = pktTick;
+                    }
+                }
+                dispatchPacket(pe, suppressSounds, suppressSounds && bigJump && nextEvNs < seekTickWindowStartNs);
             } else {
                 ReplayTimeline.GuiActionEvent ga = timeline.guiActions.get(guiActionCursor++);
                 replayWindowClick(mc, ga);
             }
         }
+        activeKeyframeAllowedNs = -1L;
 
         while (clientChatCursor < timeline.clientChats.size() && timeline.clientChats.get(clientChatCursor).relTimeNs <= targetNs) {
             ReplayTimeline.ClientChatEvent ce = timeline.clientChats.get(clientChatCursor++);
@@ -479,7 +771,7 @@ public final class ReplayPlayer {
                 playRecordedClientSound(mc, se);
             }
         }
-        while (frameCursor + 1 < timeline.frames.size() && timeline.frames.get(frameCursor + 1).relTimeNs <= targetNs) {
+        while (frameCursor + 1 < timeline.frames.size() && timeline.getFrameRelTimeNs(frameCursor + 1) <= targetNs) {
             frameCursor++;
         }
 
@@ -489,6 +781,12 @@ public final class ReplayPlayer {
 
         // Advance WorldClient, entity interpolation, InventoryPlayer animations & ItemRenderer in lockstep with clockNs
         stepReplayWorldTicks(mc);
+        if (mc.f_26407825 instanceof IAccessorWorldClient) {
+            Set<C_42232651> sq = ((IAccessorWorldClient) mc.f_26407825).getEntitySpawnQueue();
+            if (sq != null && !sq.isEmpty()) {
+                drainWorldEntitySpawnQueue(mc.f_26407825);
+            }
+        }
 
         if (frameCursor < timeline.frames.size()) {
             applyInterpolatedFrameState(mc);
@@ -519,6 +817,7 @@ public final class ReplayPlayer {
         long targetTick = clockNs / NS_PER_TICK;
         if (lastSyncedWorldTick < 0L) {
             lastSyncedWorldTick = targetTick;
+            lastPotionSyncTick = targetTick;
             return;
         }
         long diff = targetTick - lastSyncedWorldTick;
@@ -536,7 +835,12 @@ public final class ReplayPlayer {
         lastSyncedWorldTick = targetTick;
 
         if (skippedTicks > 0L) {
-            fastAdvancePotionEffects(mc, (int) Math.min(skippedTicks, 120_000L));
+            fastAdvanceOtherPotionEffects(mc, (int) Math.min(skippedTicks, 120_000L));
+        }
+        long selfPotionTicks = lastPotionSyncTick >= 0L ? Math.max(0L, targetTick - lastPotionSyncTick) : diff;
+        lastPotionSyncTick = targetTick;
+        if (selfPotionTicks > 0L && mc.f_28396371 != null) {
+            advanceLivingPotionEffects(mc.f_28396371, (int) Math.min(selfPotionTicks, 120_000L));
         }
 
         allowReplayWorldTick = true;
@@ -650,6 +954,7 @@ public final class ReplayPlayer {
                     : quantizeFixed60FpsClockNs(nextClock, timeline.durationNs);
             fastForwardTo(mc, renderTargetNs, false);
             clockNs = nextClock;
+            timeline.preloadNextSegmentIfNeeded(clockNs);
         } else {
             if (frameCursor < timeline.frames.size()) {
                 applyInterpolatedFrameState(mc);
@@ -836,9 +1141,50 @@ public final class ReplayPlayer {
         if (!playing || timeline == null || mc == null) return;
     }
 
+    private static final int MAX_CLIENTBOUND_PLAY_PACKET_ID = 73;
+    private static final boolean[] ALLOWED_PLAY_PACKETS = buildAllowedPlayPacketTable();
+
+    private static boolean[] buildAllowedPlayPacketTable() {
+        boolean[] table = new boolean[MAX_CLIENTBOUND_PLAY_PACKET_ID + 1];
+        for (int i = 0; i <= MAX_CLIENTBOUND_PLAY_PACKET_ID; i++) {
+            table[i] = true;
+        }
+        // Block non-visual, connection-mutating, local-file/resource-pack, or interactive GUI hijack packets
+        table[50] = false; // S32 ConfirmTransaction
+        table[54] = false; // S36 SignEditorOpen (opens sign editor GUI on viewer)
+        table[58] = false; // S3A TabComplete
+        table[63] = false; // S3F CustomPayload (MC|BOpen, MC|Brand, MC|TrList, arbitrary channels)
+        table[64] = false; // S40 Disconnect (closes connection / switches to Disconnected screen)
+        table[70] = false; // S46 SetCompression (mutates Netty compression pipeline)
+        table[72] = false; // S48 ResourcePackSend (level:// local saves probe or remote zip download)
+        return table;
+    }
+
+    public static boolean isPacketAllowedForReplay(int packetId) {
+        return packetId >= 0 && packetId <= MAX_CLIENTBOUND_PLAY_PACKET_ID && ALLOWED_PLAY_PACKETS[packetId];
+    }
+
+    public static void sanitizeChatComponent(C_95231345 component) {
+        sanitizeChatComponent(component, 0);
+    }
+
+    private static void sanitizeChatComponent(C_95231345 component, int depth) {
+        if (component == null || depth > 64) return;
+        C_50927867 style = component.m_07293437();
+        if (style != null && style.m_71913557() != null) {
+            style.m_77998104(null);
+        }
+        List<C_95231345> siblings = component.m_45452323();
+        if (siblings != null) {
+            for (int i = 0; i < siblings.size(); i++) {
+                sanitizeChatComponent(siblings.get(i), depth + 1);
+            }
+        }
+    }
+
     @SuppressWarnings({"unchecked", "rawtypes"})
-    private static void dispatchPacket(ReplayTimeline.PacketEvent pe, boolean suppressSounds) {
-        if (replayNetHandler == null) return;
+    private static void dispatchPacket(ReplayTimeline.PacketEvent pe, boolean suppressSounds, boolean coarseSnap) {
+        if (replayNetHandler == null || pe == null || !isPacketAllowedForReplay(pe.packetId)) return;
         ByteBuf raw = null;
         try {
             C_03562565 pkt = C_98834311.f_21760349.m_04439178(C_35369014.f_38007858, pe.packetId);
@@ -846,6 +1192,21 @@ public final class ReplayPlayer {
             if (pkt instanceof C_81132206) {
                 if (suppressSounds || !timeline.clientSounds.isEmpty()) {
                     return;
+                }
+            }
+            if (pe.packetId == 1 || pe.packetId == 7) {
+                // Cross-world / server transition during playback: reset transient per-world tracking cleanly
+                Minecraft mcWorldSwitch = Minecraft.m_20213497();
+                if (mcWorldSwitch != null && mcWorldSwitch.f_26407825 != null) {
+                    closeReplayScreenSafely(mcWorldSwitch);
+                    serverContainerOpen = false;
+                    containerSawActiveFrame = false;
+                    hasWalkAnchor = false;
+                    armInertiaInitialized = false;
+                    knownNonPlayerIds.clear();
+                    spawnedPlayerUuids.clear();
+                    pendingEquipmentByEntityId.clear();
+                    entityDiedAtNs.clear();
                 }
             }
             if (pe.packetId == 45) { // S2DPacketOpenWindow
@@ -887,6 +1248,7 @@ public final class ReplayPlayer {
             } else if (pkt instanceof C_47185453) {
                 C_95231345 comp = ((C_47185453) pkt).m_02570234();
                 if (comp != null) {
+                    sanitizeChatComponent(comp);
                     ReplayFormat.recordRecentChat(recentDispatchedChats, comp.m_42269114(), clockNs);
                 }
             }
@@ -894,11 +1256,15 @@ public final class ReplayPlayer {
             UUID tempAddedUuid = null;
             boolean tempSynthetic = false;
             int spawnedPlayerEntityId = -1;
+            int spawnReplaceEntityId = -1;
+            List<C_42232651> pendingDestroyedEntities = null;
 
             if (pkt instanceof C_18608044) {
                 C_18608044 spawnPkt = (C_18608044) pkt;
                 UUID pidUuid = spawnPkt.m_88852035();
                 spawnedPlayerEntityId = spawnPkt.m_29878225();
+                spawnReplaceEntityId = spawnedPlayerEntityId;
+                entityDiedAtNs.remove(spawnedPlayerEntityId);
                 if (pidUuid != null) {
                     if (replayNetHandler.m_00890679(pidUuid) == null) {
                         tempSynthetic = injectTempPlayerInfo(pidUuid);
@@ -907,11 +1273,58 @@ public final class ReplayPlayer {
                     spawnedPlayerUuids.add(pidUuid);
                 }
             } else if (pkt instanceof C_03408293) {
-                knownNonPlayerIds.add(((C_03408293) pkt).m_65361835());
+                int oid = ((C_03408293) pkt).m_65361835();
+                spawnReplaceEntityId = oid;
+                knownNonPlayerIds.add(oid);
+                entityDiedAtNs.remove(oid);
             } else if (pkt instanceof C_78776045) {
-                knownNonPlayerIds.add(((C_78776045) pkt).m_70417740());
+                int mid = ((C_78776045) pkt).m_70417740();
+                spawnReplaceEntityId = mid;
+                knownNonPlayerIds.add(mid);
+                entityDiedAtNs.remove(mid);
+            } else if (pe.packetId == 26 && pe.data != null && pe.data.length >= 5) {
+                // S1APacketEntityStatus: status 3 = entity death
+                int deadId = ((pe.data[0] & 0xFF) << 24)
+                        | ((pe.data[1] & 0xFF) << 16)
+                        | ((pe.data[2] & 0xFF) << 8)
+                        | (pe.data[3] & 0xFF);
+                if (pe.data[4] == 3) {
+                    entityDiedAtNs.putIfAbsent(deadId, pe.relTimeNs);
+                }
             } else if (!timelineHasSpawnPlayer) {
                 handleLegacyMissingPlayerSpawn(pkt);
+            }
+
+            Minecraft mcPre = Minecraft.m_20213497();
+            if (mcPre != null && mcPre.f_26407825 != null) {
+                if (spawnReplaceEntityId > 0
+                        && (mcPre.f_28396371 == null || spawnReplaceEntityId != mcPre.f_28396371.m_27036738())) {
+                    C_42232651 prevEnt = mcPre.f_26407825.m_99124674(spawnReplaceEntityId);
+                    if (prevEnt != null) {
+                        detachEntitySafely(mcPre.f_26407825, mcPre, prevEnt, true);
+                    }
+                } else if (pkt instanceof C_97598839) {
+                    int[] ids = ((C_97598839) pkt).m_86074015();
+                    if (ids != null && ids.length > 0) {
+                        pendingDestroyedEntities = new ArrayList<>(ids.length);
+                        for (int did : ids) {
+                            C_42232651 dent = mcPre.f_26407825.m_99124674(did);
+                            if (dent != null) {
+                                pendingDestroyedEntities.add(dent);
+                            } else {
+                                entityDiedAtNs.remove(did);
+                            }
+                        }
+                    }
+                } else if (pkt instanceof C_70193960) {
+                    int cid = ((C_70193960) pkt).m_31339429();
+                    C_42232651 cent = mcPre.f_26407825.m_99124674(cid);
+                    if (cent != null) {
+                        pendingDestroyedEntities = Collections.singletonList(cent);
+                    } else {
+                        entityDiedAtNs.remove(cid);
+                    }
+                }
             }
 
             internalWorldChange = true;
@@ -933,7 +1346,22 @@ public final class ReplayPlayer {
                     }
                 }
                 pkt.m_04853589(replayNetHandler);
-                if (pe.packetId == 45) { // S2DPacketOpenWindow
+                if (pe.packetId == 1 || pe.packetId == 7) {
+                // Cross-world / server transition during playback: reset transient per-world tracking cleanly
+                Minecraft mcWorldSwitch = Minecraft.m_20213497();
+                if (mcWorldSwitch != null && mcWorldSwitch.f_26407825 != null) {
+                    closeReplayScreenSafely(mcWorldSwitch);
+                    serverContainerOpen = false;
+                    containerSawActiveFrame = false;
+                    hasWalkAnchor = false;
+                    armInertiaInitialized = false;
+                    knownNonPlayerIds.clear();
+                    spawnedPlayerUuids.clear();
+                    pendingEquipmentByEntityId.clear();
+                    entityDiedAtNs.clear();
+                }
+            }
+            if (pe.packetId == 45) { // S2DPacketOpenWindow
                     Minecraft mcOpen = Minecraft.m_20213497();
                     if (mcOpen != null && mcOpen.f_28396371 != null && mcOpen.f_28396371.f_67740326 != null
                             && mcOpen.f_28396371.f_67740326.f_66294390 != 0) {
@@ -980,6 +1408,58 @@ public final class ReplayPlayer {
             }
             if (spawnedPlayerEntityId > 0) {
                 flushPendingEquipmentForEntity(spawnedPlayerEntityId);
+            }
+            Minecraft mcPost = Minecraft.m_20213497();
+            if (mcPost != null && mcPost.f_26407825 != null) {
+                C_34399650 wcPost = mcPost.f_26407825;
+                if (pendingDestroyedEntities != null) {
+                    for (int di = 0; di < pendingDestroyedEntities.size(); di++) {
+                        detachEntitySafely(wcPost, mcPost, pendingDestroyedEntities.get(di), true);
+                    }
+                }
+                if (coarseSnap) {
+                    int movedEid = -1;
+                    if (pkt instanceof C_14614014) {
+                        movedEid = ((C_14614014) pkt).m_55292927();
+                    } else if (pkt instanceof C_48216712) {
+                        movedEid = ((IAccessorPacketEntity) pkt).getEntityId();
+                    }
+                    if (movedEid > 0 && (mcPost.f_28396371 == null || movedEid != mcPost.f_28396371.m_27036738())) {
+                        C_42232651 movedEnt = wcPost.m_99124674(movedEid);
+                        if (movedEnt != null) {
+                            snapEntityToLatestTarget(wcPost, movedEnt);
+                        }
+                    }
+                }
+                if (pkt instanceof C_62858513 && ((C_62858513) pkt).m_60153920() != 0 && wcPost.f_97717459 != null) {
+                    int loadedCx = ((C_62858513) pkt).m_57439980();
+                    int loadedCz = ((C_62858513) pkt).m_99922600();
+                    for (C_42232651 ent : new ArrayList<>(wcPost.f_97717459)) {
+                        if (ent == null || ent == mcPost.f_28396371 || ent.f_42219270) continue;
+                        int ecx = (int) Math.floor(ent.f_78826675 / 16.0);
+                        int ecz = (int) Math.floor(ent.f_97691941 / 16.0);
+                        if (ecx == loadedCx && ecz == loadedCz) {
+                            try { wcPost.m_15238577(ent, false); } catch (Throwable ignored) {}
+                        }
+                    }
+                    if (wcPost instanceof IAccessorWorldClient) {
+                        Set<C_42232651> allPost = ((IAccessorWorldClient) wcPost).getEntityList();
+                        if (allPost != null) {
+                            for (C_42232651 ent : new ArrayList<>(allPost)) {
+                                if (ent != null && !(ent instanceof C_57778754)
+                                        && !ent.f_42219270 && wcPost.m_99124674(ent.m_27036738()) == ent
+                                        && !wcPost.f_97717459.contains(ent)) {
+                                    int ecx = (int) Math.floor(ent.f_78826675 / 16.0);
+                                    int ecz = (int) Math.floor(ent.f_97691941 / 16.0);
+                                    if (ecx == loadedCx && ecz == loadedCz) {
+                                        ent.f_01494961 = true;
+                                        try { wcPost.m_09670988(ent); } catch (Throwable ignored) {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         } catch (Throwable t) {
             if (packetErrorLogBudget > 0) {
@@ -1124,9 +1604,8 @@ public final class ReplayPlayer {
         }
     }
 
-    private static void fastAdvancePotionEffects(Minecraft mc, int ticks) {
+    private static void fastAdvanceOtherPotionEffects(Minecraft mc, int ticks) {
         if (mc == null || ticks <= 0) return;
-        advanceLivingPotionEffects(mc.f_28396371, ticks);
         if (mc.f_26407825 != null && mc.f_26407825.f_51003174 != null) {
             for (C_40996800 p : new ArrayList<>(mc.f_26407825.f_51003174)) {
                 if (p != null && p != mc.f_28396371) {
@@ -1222,6 +1701,12 @@ public final class ReplayPlayer {
         double x1 = lerp(f1.prevPosX, f1.posX, f1.partialTicks);
         double y1 = lerp(f1.prevPosY, f1.posY, f1.partialTicks);
         double z1 = lerp(f1.prevPosZ, f1.posZ, f1.partialTicks);
+        double jumpSq = (x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0) + (z1 - z0) * (z1 - z0);
+        if (jumpSq > 64.0) {
+            alpha = 0f;
+            hasWalkAnchor = false;
+            armInertiaInitialized = false;
+        }
 
         double exactX = lerp(x0, x1, alpha);
         double exactY = lerp(y0, y1, alpha);
@@ -1446,10 +1931,14 @@ public final class ReplayPlayer {
                 internalWorldChange = false;
             }
         }
+        ReplayTimeline prevTimeline = timeline;
         replayNetHandler = null;
         replayNetMgr = null;
         timeline = null;
         currentMeta = null;
+        if (prevTimeline != null) {
+            try { prevTimeline.close(); } catch (Throwable ignored) {}
+        }
     }
 
     private static boolean enchantBridgeChecked = false;

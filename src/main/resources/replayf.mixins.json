@@ -26,7 +26,9 @@
     "SoundManagerMixin",
     "WorldClientMixin",
     "WorldMixin",
+    "accessor.IAccessorChunkProviderClient",
     "accessor.IAccessorEntityLivingBase",
+    "accessor.IAccessorEntityOtherPlayerMP",
     "accessor.IAccessorEntityPlayer",
     "accessor.IAccessorGuiChat",
     "accessor.IAccessorKeyBinding",
@@ -35,6 +37,7 @@
     "accessor.IAccessorNetworkManager",
     "accessor.IAccessorPacketEntity",
     "accessor.IAccessorPotionEffect",
-    "accessor.IAccessorS38PacketPlayerListItem"
+    "accessor.IAccessorS38PacketPlayerListItem",
+    "accessor.IAccessorWorldClient"
   ]
 }

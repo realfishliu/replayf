@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "replayf",
-  "version": "1.0.0",
+  "version": "1.0.0+1.8.9-ornithe",
   "name": "ReplayF",
   "description": "Automatic per-match packet + per-frame first-person client state recorder, offline replay viewer, and HUD/mod visibility filter for Minecraft 1.8.9 (Ornithe/Fabric + OneConfig).",
   "authors": [
@@ -20,7 +20,10 @@
   ],
   "depends": {
     "minecraft": "1.8.9",
-    "fabricloader": ">=0.14.0",
-    "oneconfigv1": ">=1.4.0"
+    "fabricloader": ">=0.19.5",
+    "oneconfig": ">=1.10.0",
+    "polycompose": ">=3.1.2",
+    "fabric-language-kotlin": ">=1.14.4+kotlin.2.5.0",
+    "osl-core": ">=0.10.0"
   }
 }

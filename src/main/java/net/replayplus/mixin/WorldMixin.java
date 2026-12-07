@@ -24,7 +24,7 @@ public abstract class WorldMixin {
 
     @Inject(method = "m_97254881(ILnet/minecraft/unmapped/C_32594356;I)V", at = @At("HEAD"))
     private void replayplus$recordLocalBlockBreakProgress(int breakerId, C_32594356 pos, int progress, CallbackInfo ci) {
-        if (pos == null || ReplayPlayer.isPlayingReplay() || !ReplayRecorder.isBufferingOrRecording()) {
+        if (pos == null || ReplayPlayer.isPlayingReplay() || !ReplayRecorder.isActivelyRecording()) {
             return;
         }
         Minecraft mc = Minecraft.m_20213497();

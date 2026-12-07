@@ -23,7 +23,7 @@ public abstract class SoundManagerMixin {
     }
 
     private static void recordSound(C_53396390 sound, int delayTicks) {
-        if (sound == null || ReplayPlayer.isPlayingReplay() || !ReplayRecorder.isBufferingOrRecording()) {
+        if (sound == null || ReplayPlayer.isPlayingReplay() || !ReplayRecorder.isActivelyRecording()) {
             return;
         }
         C_22168528 loc = sound.m_45862396();

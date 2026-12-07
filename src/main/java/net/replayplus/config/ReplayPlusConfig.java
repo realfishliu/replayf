@@ -77,6 +77,37 @@ public class ReplayPlusConfig extends Config {
     public float maxStoredReplays = 30.0f;
 
     @Switch(
+        title = "Continue on Same Game ID",
+        description = "If the current match shares the same server/game ID (e.g. m188W) as the previous auto-replay, append to it instead of splitting.",
+        category = "Recording"
+    )
+    public boolean continueSameGameId = true;
+
+    @Switch(
+        title = "Keep Manual Session on Disconnect",
+        description = "ON: pauses manual timer when disconnected and continues in the same file on rejoin. OFF: saves manual replay immediately on disconnect.",
+        category = "Recording"
+    )
+    public boolean keepManualSessionOnDisconnect = false;
+
+    @Switch(
+        title = "Enable Time-Window Buffer",
+        description = "Continuously keeps a rolling buffer (up to 20 min, paused across disconnects) for instant clip saving via keybind or /rpf clip.",
+        category = "Recording"
+    )
+    public boolean enableClipBuffer = false;
+
+    @Slider(
+        title = "Time-Window Length (min)",
+        description = "How many minutes before pressing the Save Clip hotkey to keep (up to 20 minutes).",
+        min = 1.0f,
+        max = 20.0f,
+        step = 1.0f,
+        category = "Recording"
+    )
+    public float clipWindowMinutes = 5.0f;
+
+    @Switch(
         title = "Record BedWars",
         description = "Automatically record BedWars matches.",
         category = "Game Filters"
@@ -140,11 +171,25 @@ public class ReplayPlusConfig extends Config {
     public boolean originalFramePacing = true;
 
     @Switch(
-        title = "Show Recording Badge HUD",
-        description = "Displays a compact REC / Match State pill in the top-left corner while actively recording.",
-        category = "HUD & Filters"
+        title = "Show Auto Match HUD",
+        description = "Displays the recording badge HUD during automatic match recording.",
+        category = "HUD"
     )
-    public boolean showRecordingHud = true;
+    public boolean showAutoRecordingHud = true;
+
+    @Switch(
+        title = "Show Manual Recording HUD",
+        description = "Displays the recording badge HUD during manual recording.",
+        category = "HUD"
+    )
+    public boolean showManualRecordingHud = true;
+
+    @Switch(
+        title = "Show Time-Window Clip HUD",
+        description = "Displays the clip buffer badge HUD when the rolling time-window clip buffer is active.",
+        category = "HUD"
+    )
+    public boolean showClipRecordingHud = true;
 
     @Keybind(
         title = "Open ReplayF Menu",
@@ -159,6 +204,20 @@ public class ReplayPlusConfig extends Config {
         category = "Keybinds"
     )
     public OneConfigKeybind playPauseKey = bind(ReplayPlusMod::toggleReplayPause);
+
+    @Keybind(
+        title = "Manual Record Start / Stop",
+        description = "Start or stop a manual cross-world recording (saves active auto-match first if running).",
+        category = "Keybinds"
+    )
+    public OneConfigKeybind manualRecordKey = bind(ReplayPlusMod::requestManualToggle);
+
+    @Keybind(
+        title = "Save Time-Window Replay",
+        description = "Save the last configured minutes (up to 20 min) from the rolling buffer into a replay.",
+        category = "Keybinds"
+    )
+    public OneConfigKeybind saveClipKey = bind(ReplayPlusMod::requestClipSave);
 
     private static OneConfigKeybind bind(Runnable action) {
         return KeybindHelper.builder().action(action).build();
@@ -222,13 +281,16 @@ public class ReplayPlusConfig extends Config {
             ReplayPlusConfig cfg = INSTANCE;
             if (oldBind == cfg.openMenuKey) cfg.openMenuKey = newBind;
             else if (oldBind == cfg.playPauseKey) cfg.playPauseKey = newBind;
+            else if (oldBind == cfg.manualRecordKey) cfg.manualRecordKey = newBind;
+            else if (oldBind == cfg.saveClipKey) cfg.saveClipKey = newBind;
             else return Unit.INSTANCE;
             cfg.scheduleSave();
             return Unit.INSTANCE;
         });
         KeybindManager.addMenuEditListener(bind -> {
             ReplayPlusConfig cfg = INSTANCE;
-            if (bind == cfg.openMenuKey || bind == cfg.playPauseKey) {
+            if (bind == cfg.openMenuKey || bind == cfg.playPauseKey
+                    || bind == cfg.manualRecordKey || bind == cfg.saveClipKey) {
                 cfg.scheduleSave();
             }
             return Unit.INSTANCE;

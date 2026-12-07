@@ -5,7 +5,33 @@ import java.util.Iterator;
 
 public final class ReplayFormat {
     public static final int MAGIC = 0x52504C53; // "RPLS"
-    public static final int VERSION = 4;
+    public static final int VERSION = 6;
+
+    public static final byte MARKER_MATCH_START = 1;
+    public static final byte MARKER_MATCH_END = 2;
+    public static final byte MARKER_SEGMENT_KEYFRAME = 3;
+    public static final byte MARKER_WORLD_TRANSITION = 4;
+
+    public static final String ZIP_MANIFEST_ENTRY = "replayf/manifest.json";
+    public static final String ZIP_METADATA_ENTRY = "replayf/meta.json";
+    public static final String ZIP_SEG_PREFIX = "replayf/seg_";
+
+    // Bitmask flags for v5 compact REC_FRAME_STATE records
+    public static final int F5_GUI_KIND_MASK = 0x7;
+    public static final int F5_TPV_SHIFT = 3;
+    public static final int F5_TPV_MASK = 0x3 << F5_TPV_SHIFT;
+    public static final int F5_HELD_SLOT_SHIFT = 5;
+    public static final int F5_HELD_SLOT_MASK = 0xF << F5_HELD_SLOT_SHIFT;
+    public static final int F5_SWINGING = 1 << 9;
+    public static final int F5_SNEAKING = 1 << 10;
+    public static final int F5_SPRINTING = 1 << 11;
+    public static final int F5_ON_GROUND = 1 << 12;
+    public static final int F5_TAB_DOWN = 1 << 13;
+    public static final int F5_LMB_DOWN = 1 << 14;
+    public static final int F5_RMB_DOWN = 1 << 15;
+    public static final int F5_HAS_CHAT_INPUT = 1 << 16;
+    public static final int F5_HAS_GUI_MOUSE = 1 << 17;
+    public static final int F5_HAS_ZOOM = 1 << 18;
 
     public static final byte REC_S2C_PACKET = 1;
     public static final byte REC_FRAME_STATE = 2;
@@ -15,6 +41,7 @@ public final class ReplayFormat {
     public static final byte REC_CLIENT_SOUND = 6;
     public static final byte REC_GUI_ACTION = 7;
     public static final byte REC_METADATA = 8;
+    public static final byte REC_KEYFRAME_PACKET = 9;
 
     public static final long CHAT_DEDUP_WINDOW_NS = 2_500_000_000L;
 

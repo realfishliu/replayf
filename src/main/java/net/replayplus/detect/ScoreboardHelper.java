@@ -112,4 +112,28 @@ public final class ScoreboardHelper {
         }
         return false;
     }
+
+    /**
+     * Extracts Hypixel per-game server/instance ID from the scoreboard header date line
+     * (e.g. "12/07/26 m188W" -> "m188W"). Ignores lobby tags ("L45A", "lobby3").
+     */
+    public static String extractHypixelGameId(List<String> lines) {
+        if (lines == null || lines.isEmpty()) return "";
+        for (String line : lines) {
+            if (line == null || line.isEmpty()) continue;
+            String trimmed = line.trim();
+            // Match date prefix (MM/DD/YY or DD/MM/YY or YYYY/MM/DD) followed by whitespace and instance token
+            String[] tokens = trimmed.split("\\s+");
+            if (tokens.length >= 2 && tokens[0].contains("/")) {
+                String candidate = tokens[1].trim();
+                if (!candidate.isEmpty()
+                        && candidate.charAt(0) != 'L'
+                        && !candidate.toLowerCase(Locale.ROOT).startsWith("lobby")
+                        && candidate.length() >= 3 && candidate.length() <= 24) {
+                    return candidate;
+                }
+            }
+        }
+        return "";
+    }
 }

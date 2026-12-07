@@ -37,7 +37,7 @@ public abstract class PlayerControllerMPMixin {
     private void replayplus$beforeRightClick(C_57778754 player, C_34399650 world, C_88708284 stack,
                                              C_32594356 pos, C_28786548 facing, C_94584382 hitVec,
                                              CallbackInfoReturnable<Boolean> cir) {
-        if (world == null || pos == null || facing == null || ReplayPlayer.isPlayingReplay() || !ReplayRecorder.isBufferingOrRecording()) {
+        if (world == null || pos == null || facing == null || ReplayPlayer.isPlayingReplay() || !ReplayRecorder.isActivelyRecording()) {
             replayplus$targetPos = null;
             return;
         }
@@ -56,7 +56,7 @@ public abstract class PlayerControllerMPMixin {
         if (replayplus$targetPos == null || world == null || pos == null) return;
         C_32594356 tPos = replayplus$targetPos;
         replayplus$targetPos = null;
-        if (!Boolean.TRUE.equals(cir.getReturnValue()) || ReplayPlayer.isPlayingReplay() || !ReplayRecorder.isBufferingOrRecording()) {
+        if (!Boolean.TRUE.equals(cir.getReturnValue()) || ReplayPlayer.isPlayingReplay() || !ReplayRecorder.isActivelyRecording()) {
             return;
         }
         if (world.m_77852500(pos) != replayplus$prevPosState) {
@@ -85,7 +85,7 @@ public abstract class PlayerControllerMPMixin {
     )
     private void replayplus$recordWindowClick(int windowId, int slotId, int mouseButton, int mode,
                                               C_40996800 player, CallbackInfoReturnable<C_88708284> cir) {
-        if (!ReplayPlayer.isPlayingReplay() && ReplayRecorder.isBufferingOrRecording()) {
+        if (!ReplayPlayer.isPlayingReplay() && ReplayRecorder.isActivelyRecording()) {
             ReplayRecorder.onClientWindowClick(windowId, slotId, mouseButton, mode);
         }
     }
@@ -96,7 +96,7 @@ public abstract class PlayerControllerMPMixin {
     )
     private void replayplus$beforeDestroyBlock(C_32594356 pos, C_28786548 side, CallbackInfoReturnable<Boolean> cir) {
         replayplus$destroyPrevState = null;
-        if (pos == null || ReplayPlayer.isPlayingReplay() || !ReplayRecorder.isBufferingOrRecording()) {
+        if (pos == null || ReplayPlayer.isPlayingReplay() || !ReplayRecorder.isActivelyRecording()) {
             return;
         }
         Minecraft mc = Minecraft.m_20213497();
@@ -113,7 +113,7 @@ public abstract class PlayerControllerMPMixin {
         C_15815210 prevState = replayplus$destroyPrevState;
         replayplus$destroyPrevState = null;
         if (!Boolean.TRUE.equals(cir.getReturnValue()) || pos == null
-                || ReplayPlayer.isPlayingReplay() || !ReplayRecorder.isBufferingOrRecording()) {
+                || ReplayPlayer.isPlayingReplay() || !ReplayRecorder.isActivelyRecording()) {
             return;
         }
         Minecraft mc = Minecraft.m_20213497();

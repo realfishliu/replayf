@@ -21,7 +21,7 @@ public abstract class GuiNewChatMixin {
 
     @Inject(method = "m_21304075(Lnet/minecraft/unmapped/C_95231345;I)V", at = @At("HEAD"))
     private void replayplus$captureLocalChat(C_95231345 component, int chatLineId, CallbackInfo ci) {
-        if (component == null || ReplayPlayer.isPlayingReplay() || !ReplayRecorder.isBufferingOrRecording()) {
+        if (component == null || ReplayPlayer.isPlayingReplay() || !ReplayRecorder.isActivelyRecording()) {
             return;
         }
         String formatted = component.m_42269114();

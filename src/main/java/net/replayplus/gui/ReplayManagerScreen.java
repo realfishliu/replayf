@@ -38,6 +38,8 @@ public class ReplayManagerScreen extends C_85740840 {
     private static final int BTN_NOTE = 8;
     private static final int BTN_SHARE = 9;
     private static final int BTN_IMPORT_LINK = 10;
+    private static final int BTN_FAVORITE = 11;
+    private static final int BTN_MODE_FILTER = 12;
 
     private static final int BTN_PB_TOGGLE = 20;
     private static final int BTN_PB_SPEED = 24;
@@ -47,6 +49,11 @@ public class ReplayManagerScreen extends C_85740840 {
     private static final int BTN_MODAL_CANCEL = 101;
     private static final int BTN_NOTE_CLEAR = 102;
     private static final int BTN_LINK_PASTE = 103;
+    private static final int BTN_IMPORT_SAVE_ONLY = 104;
+
+    public static final String[] MODE_FILTER_LABELS = {
+        "All Modes", "Manual", "BedWars", "Duels", "SkyWars", "Murder", "Arcade", "Other"
+    };
 
     private enum ModalType {
         NONE,
@@ -59,6 +66,17 @@ public class ReplayManagerScreen extends C_85740840 {
     private List<ReplayMetadata> replays = new ArrayList<>();
     private int selectedIdx = 0;
     private int scrollOffset = 0;
+    private boolean viewingFavorites = false;
+    private int favoritesCount = 0;
+    private int[] folderHitbox = null;
+    private String searchQuery = "";
+    private boolean searchFocused = false;
+    private int modeFilterIdx = 0;
+    private int[] searchHitbox = null;
+    private int[] searchClearHitbox = null;
+    private ReplayStorage.StorageStats cachedStorageStats = new ReplayStorage.StorageStats(0L, 0, 0);
+    private boolean playAfterImportConfirm = true;
+    private int visibleRowCount = 6;
     private int lastClickedRow = -1;
     private long lastRowClickMs = 0L;
     private static final C_22168528 UNKNOWN_SERVER_ICON = new C_22168528("textures/misc/unknown_server.png");
@@ -115,9 +133,96 @@ public class ReplayManagerScreen extends C_85740840 {
     }
 
     private void refreshList() {
-        replays = ReplayStorage.listReplays();
+        refreshList(null);
+    }
+
+    private void refreshList(String preserveFileName) {
+        List<ReplayMetadata> source;
+        if (viewingFavorites) {
+            source = ReplayStorage.listFavorites();
+            favoritesCount = source.size();
+        } else {
+            source = ReplayStorage.listReplays();
+            favoritesCount = ReplayStorage.listFavorites().size();
+        }
+        replays = filterReplays(source, searchQuery, modeFilterIdx);
+        cachedStorageStats = ReplayStorage.getStorageStats();
+        if (preserveFileName != null && !preserveFileName.isEmpty()) {
+            for (int i = 0; i < replays.size(); i++) {
+                if (preserveFileName.equals(replays.get(i).fileName)) {
+                    selectedIdx = i;
+                    ensureSelectedVisible();
+                    return;
+                }
+            }
+        }
         if (selectedIdx >= replays.size()) {
             selectedIdx = Math.max(0, replays.size() - 1);
+        }
+        ensureSelectedVisible();
+    }
+
+    public static List<ReplayMetadata> filterReplays(List<ReplayMetadata> source, String query, int modeFilterIndex) {
+        if (source == null || source.isEmpty()) return new ArrayList<>();
+        String q = query != null ? query.trim().toLowerCase(Locale.ROOT) : "";
+        String modeFilter = (modeFilterIndex >= 0 && modeFilterIndex < MODE_FILTER_LABELS.length)
+                ? MODE_FILTER_LABELS[modeFilterIndex]
+                : "All Modes";
+        boolean checkMode = !"All Modes".equals(modeFilter);
+        if (q.isEmpty() && !checkMode) {
+            return new ArrayList<>(source);
+        }
+        List<ReplayMetadata> out = new ArrayList<>(source.size());
+        for (ReplayMetadata m : source) {
+            if (m == null) continue;
+            if (checkMode && !matchesModeFilter(m, modeFilter)) {
+                continue;
+            }
+            if (!q.isEmpty() && !matchesSearchQuery(m, q)) {
+                continue;
+            }
+            out.add(m);
+        }
+        return out;
+    }
+
+    private static boolean matchesModeFilter(ReplayMetadata m, String filterLabel) {
+        if ("Manual".equals(filterLabel)) {
+            return m.manual;
+        }
+        String g = (m.gameType != null ? m.gameType : "").toLowerCase(Locale.ROOT);
+        String t = (m.title != null ? m.title : "").toLowerCase(Locale.ROOT);
+        String combined = g + " " + t;
+        if ("Other".equals(filterLabel)) {
+            return !m.manual && !combined.contains("bedwars") && !combined.contains("bed wars")
+                    && !combined.contains("duels") && !combined.contains("skywars") && !combined.contains("sky wars")
+                    && !combined.contains("murder") && !combined.contains("arcade");
+        }
+        if ("BedWars".equals(filterLabel)) return combined.contains("bedwars") || combined.contains("bed wars");
+        if ("SkyWars".equals(filterLabel)) return combined.contains("skywars") || combined.contains("sky wars");
+        return combined.contains(filterLabel.toLowerCase(Locale.ROOT));
+    }
+
+    private static boolean matchesSearchQuery(ReplayMetadata m, String q) {
+        return containsIgnoreCase(m.getDisplayTitle(), q)
+                || containsIgnoreCase(m.gameType, q)
+                || containsIgnoreCase(m.mode, q)
+                || containsIgnoreCase(m.mapName, q)
+                || containsIgnoreCase(m.serverIp, q)
+                || containsIgnoreCase(m.note, q)
+                || containsIgnoreCase(m.fileName, q);
+    }
+
+    private static boolean containsIgnoreCase(String s, String q) {
+        return s != null && !s.isEmpty() && s.toLowerCase(Locale.ROOT).contains(q);
+    }
+
+    private void ensureSelectedVisible() {
+        int vis = Math.max(1, visibleRowCount);
+        if (selectedIdx < scrollOffset) {
+            scrollOffset = Math.max(0, selectedIdx);
+        } else if (selectedIdx >= scrollOffset + vis) {
+            scrollOffset = Math.max(0, selectedIdx - vis + 1);
         }
     }
 
@@ -141,18 +246,29 @@ public class ReplayManagerScreen extends C_85740840 {
             this.f_78519977.add(new ReplayUi.FlatButton(BTN_PB_STOP, cx + 20, topY, 114, 18, "§cStop & Exit"));
         }
 
+        int listX = Math.max(16, cx - 224);
+        int listW = Math.min(448, this.f_05230747 - 32);
+        int listTop = ReplayPlayer.isPlayingReplay() ? 84 : 40;
+        int filterBarY = listTop + 4 + 24 + 3;
+        String modeLbl = "§7Mode: §f" + MODE_FILTER_LABELS[modeFilterIdx % MODE_FILTER_LABELS.length];
+        this.f_78519977.add(new ReplayUi.FlatButton(BTN_MODE_FILTER, listX + listW - 5 - 108, filterBarY, 108, 18, modeLbl));
+
         int botY1 = h - 52;
         int botY2 = h - 28;
-        this.f_78519977.add(new ReplayUi.FlatButton(BTN_PLAY, cx - 184, botY1, 72, 20, "§f▶ Play"));
-        this.f_78519977.add(new ReplayUi.FlatButton(BTN_FILTERS, cx - 108, botY1, 76, 20, "§fFilters"));
-        this.f_78519977.add(new ReplayUi.FlatButton(BTN_PIN, cx - 28, botY1, 52, 20, "§f★ Pin"));
-        this.f_78519977.add(new ReplayUi.FlatButton(BTN_NOTE, cx + 28, botY1, 62, 20, "§fNotes"));
-        this.f_78519977.add(new ReplayUi.FlatButton(BTN_SHARE, cx + 94, botY1, 90, 20, "§fShare File"));
+        ReplayMetadata sel = getSelectedMeta();
+        String pinLbl = (sel != null && sel.pinned) ? "§fUnpin" : "§f★ Pin";
+        String favLbl = viewingFavorites ? "§fMove Out" : "§f+ Favorite";
+        this.f_78519977.add(new ReplayUi.FlatButton(BTN_PLAY, cx - 201, botY1, 64, 20, "§f▶ Play"));
+        this.f_78519977.add(new ReplayUi.FlatButton(BTN_FILTERS, cx - 133, botY1, 60, 20, "§fFilters"));
+        this.f_78519977.add(new ReplayUi.FlatButton(BTN_PIN, cx - 69, botY1, 60, 20, pinLbl));
+        this.f_78519977.add(new ReplayUi.FlatButton(BTN_FAVORITE, cx - 5, botY1, 74, 20, favLbl));
+        this.f_78519977.add(new ReplayUi.FlatButton(BTN_NOTE, cx + 73, botY1, 54, 20, "§fNotes"));
+        this.f_78519977.add(new ReplayUi.FlatButton(BTN_SHARE, cx + 131, botY1, 70, 20, "§fShare File"));
 
-        this.f_78519977.add(new ReplayUi.FlatButton(BTN_IMPORT_LINK, cx - 184, botY2, 96, 20, "§f+ Open Link"));
-        this.f_78519977.add(new ReplayUi.FlatButton(BTN_DELETE, cx - 84, botY2, 72, 20, "§cDelete"));
-        this.f_78519977.add(new ReplayUi.FlatButton(BTN_FOLDER, cx - 8, botY2, 92, 20, "§fOpen Folder"));
-        this.f_78519977.add(new ReplayUi.FlatButton(BTN_BACK, cx + 88, botY2, 96, 20,
+        this.f_78519977.add(new ReplayUi.FlatButton(BTN_IMPORT_LINK, cx - 201, botY2, 98, 20, "§f+ Open Link"));
+        this.f_78519977.add(new ReplayUi.FlatButton(BTN_DELETE, cx - 99, botY2, 92, 20, "§cDelete"));
+        this.f_78519977.add(new ReplayUi.FlatButton(BTN_FOLDER, cx - 3, botY2, 100, 20, "§fOpen Folder"));
+        this.f_78519977.add(new ReplayUi.FlatButton(BTN_BACK, cx + 101, botY2, 100, 20,
                 ReplayPlayer.isPlayingReplay() ? "§fBack to Replay" : "§fBack"));
     }
 
@@ -167,10 +283,14 @@ public class ReplayManagerScreen extends C_85740840 {
         } else if (modal == ModalType.IMPORT_LINK) {
             if (ReplayShareManager.isBusy()) {
                 this.f_78519977.add(new ReplayUi.FlatButton(BTN_MODAL_CANCEL, cx - 60, cy + 44, 120, 20, "Cancel Download"));
+            } else if (ReplayShareManager.getStatus() == ReplayShareManager.ImportStatus.AWAITING_CONFIRM) {
+                this.f_78519977.add(new ReplayUi.FlatButton(BTN_MODAL_CONFIRM, cx - 156, cy + 46, 108, 20, "§fConfirm & Play"));
+                this.f_78519977.add(new ReplayUi.FlatButton(BTN_IMPORT_SAVE_ONLY, cx - 44, cy + 46, 94, 20, "§fSave Only"));
+                this.f_78519977.add(new ReplayUi.FlatButton(BTN_MODAL_CANCEL, cx + 54, cy + 46, 102, 20, "Cancel"));
             } else {
                 String okLabel = ReplayShareManager.getStatus() == ReplayShareManager.ImportStatus.FAILED
                         ? "§fRetry Import"
-                        : "§fImport & Play";
+                        : "§fCheck Link";
                 this.f_78519977.add(new ReplayUi.FlatButton(BTN_MODAL_CONFIRM, cx - 134, cy + 44, 96, 20, okLabel));
                 this.f_78519977.add(new ReplayUi.FlatButton(BTN_LINK_PASTE, cx - 34, cy + 44, 68, 20, "§fPaste"));
                 this.f_78519977.add(new ReplayUi.FlatButton(BTN_MODAL_CANCEL, cx + 38, cy + 44, 96, 20, "Cancel"));
@@ -220,9 +340,36 @@ public class ReplayManagerScreen extends C_85740840 {
                 return;
             case BTN_PIN:
                 if (sel != null) {
+                    String fn = sel.fileName;
                     ReplayStorage.togglePinned(sel);
-                    refreshList();
-                    showToast(sel.pinned ? "§ePinned replay" : "§7Unpinned replay");
+                    refreshList(fn);
+                    rebuildButtons();
+                    showToast(sel.pinned ? "§fPinned to top (protected from delete)" : "§7Unpinned replay");
+                } else {
+                    showToast("§cNo replay selected");
+                }
+                return;
+            case BTN_FAVORITE:
+                if (sel == null) {
+                    showToast("§cNo replay selected");
+                    return;
+                }
+                if (viewingFavorites) {
+                    if (ReplayStorage.removeFromFavorites(sel)) {
+                        refreshList();
+                        rebuildButtons();
+                        showToast("§7Moved out of Favorites: " + sel.getDisplayTitle());
+                    } else {
+                        showToast("§cFailed to move replay out of Favorites");
+                    }
+                } else {
+                    if (ReplayStorage.moveToFavorites(sel)) {
+                        refreshList();
+                        rebuildButtons();
+                        showToast("§fAdded to Favorites: " + sel.getDisplayTitle());
+                    } else {
+                        showToast("§cFailed to add replay to Favorites");
+                    }
                 }
                 return;
             case BTN_NOTE:
@@ -239,20 +386,46 @@ public class ReplayManagerScreen extends C_85740840 {
                 }
                 return;
             }
+            case BTN_MODE_FILTER:
+                modeFilterIdx = (modeFilterIdx + 1) % MODE_FILTER_LABELS.length;
+                selectedIdx = 0;
+                scrollOffset = 0;
+                lastClickedRow = -1;
+                refreshList();
+                rebuildButtons();
+                return;
             case BTN_IMPORT_LINK:
                 openWithImportLink("");
                 rebuildButtons();
                 return;
             case BTN_DELETE:
-                if (sel != null) {
-                    ReplayStorage.deleteReplay(sel);
+                if (sel == null) {
+                    showToast("§cNo replay selected");
+                    return;
+                }
+                if (sel.pinned && (viewingFavorites || sel.favorite)) {
+                    showToast("§cUnpin and move out of Favorites before deleting");
+                    return;
+                }
+                if (viewingFavorites || sel.favorite) {
+                    showToast("§cMove out of Favorites before deleting");
+                    return;
+                }
+                if (sel.pinned || ReplayStorage.isDeletionProtected(sel)) {
+                    showToast("§cUnpin replay before deleting");
+                    return;
+                }
+                if (ReplayStorage.deleteReplay(sel)) {
                     refreshList();
+                    rebuildButtons();
                     showToast("§cDeleted: " + sel.getDisplayTitle());
+                } else {
+                    showToast("§cCould not delete replay");
                 }
                 return;
             case BTN_FOLDER:
                 try {
-                    File dir = ReplayStorage.getReplayDir().toFile();
+                    File dir = (viewingFavorites ? ReplayStorage.getFavoritesDir() : ReplayStorage.getReplayDir()).toFile();
                     if (Desktop.isDesktopSupported()) {
                         Desktop.getDesktop().open(dir);
                     } else {
@@ -325,7 +498,23 @@ public class ReplayManagerScreen extends C_85740840 {
             return;
         }
         if (modal == ModalType.IMPORT_LINK) {
+            ReplayShareManager.ImportStatus curSt = ReplayShareManager.getStatus();
+            if (curSt == ReplayShareManager.ImportStatus.AWAITING_CONFIRM) {
+                if (id == BTN_MODAL_CONFIRM || id == BTN_IMPORT_SAVE_ONLY) {
+                    playAfterImportConfirm = (id == BTN_MODAL_CONFIRM);
+                    ReplayShareManager.confirmPendingImport();
+                    lastObservedImportStatus = ReplayShareManager.ImportStatus.AWAITING_CONFIRM;
+                    rebuildButtons();
+                } else if (id == BTN_MODAL_CANCEL) {
+                    ReplayShareManager.cancelPendingImport();
+                    lastObservedImportStatus = ReplayShareManager.getStatus();
+                    modal = ModalType.NONE;
+                    rebuildButtons();
+                }
+                return;
+            }
             if (id == BTN_MODAL_CONFIRM && !ReplayShareManager.isBusy()) {
+                playAfterImportConfirm = true;
                 ReplayShareManager.startImportAsync(linkDraft);
                 lastObservedImportStatus = ReplayShareManager.getStatus();
                 rebuildButtons();
@@ -363,9 +552,14 @@ public class ReplayManagerScreen extends C_85740840 {
         C_29058632.m_57734177(0, 0, this.f_05230747, 34, 0x99000000);
         C_29058632.m_57734177(0, 34, this.f_05230747, 35, 0x24FFFFFF);
         ReplayUi.drawLogo(this.f_78495264, listX + 4, 10, 14);
-        String header = "§f§lReplayF §8· §7First-Person Match Manager";
+        String header = viewingFavorites
+                ? "§f§lReplayF §8· §fFavorites"
+                : "§f§lReplayF §8· §7First-Person Match Manager";
         this.f_11884601.m_72964882(header, listX + 23, 13, 0xFFFFFFFF);
-        String countPill = "§7" + replays.size() + " §8Replays";
+        String countPill = (viewingFavorites
+                ? ("§f" + replays.size() + " §8Favorites")
+                : ("§7" + replays.size() + " §8Replays"))
+                + "  §8·  §7" + ReplayStorage.formatSizeBytes(cachedStorageStats.totalBytes);
         int cw = this.f_11884601.m_09235706(countPill);
         this.f_11884601.m_72964882(countPill, listX + listW - cw - 4, 13, 0xFFFFFFFF);
 
@@ -394,13 +588,71 @@ public class ReplayManagerScreen extends C_85740840 {
         int listBottom = this.f_07021018 - 62;
         ReplayUi.drawPanel(listX, listTop, listX + listW, listBottom, 0x52000000, 0x1CFFFFFF);
 
+        int folderY = listTop + 4;
+        int folderH = 24;
+        int folderX1 = listX + 5;
+        int folderX2 = listX + listW - 5;
+        boolean folderHover = modal == ModalType.NONE
+                && mouseX >= folderX1 && mouseX <= folderX2
+                && mouseY >= folderY && mouseY < folderY + folderH;
+        ReplayUi.drawPanel(folderX1, folderY, folderX2, folderY + folderH,
+                folderHover ? 0x90000000 : 0x70000000,
+                folderHover ? 0xAAFFFFFF : (viewingFavorites ? 0x66FFFFFF : 0x2EFFFFFF));
+        ReplayUi.drawFolderIcon(this.f_78495264, folderX1 + 7, folderY + 5, 14);
+        if (viewingFavorites) {
+            this.f_11884601.m_72964882("§f§l< Back to All Replays", folderX1 + 26, folderY + 8, 0xFFFFFFFF);
+            String note = "§7Move out to delete  §8·  §f" + replays.size() + " §8items";
+            this.f_11884601.m_72964882(note, folderX2 - this.f_11884601.m_09235706(note) - 8, folderY + 8, 0xFFFFFFFF);
+        } else {
+            this.f_11884601.m_72964882("§f§lFavorites Folder", folderX1 + 26, folderY + 8, 0xFFFFFFFF);
+            String rightTxt = "§7" + favoritesCount + " saved  §8>";
+            this.f_11884601.m_72964882(rightTxt, folderX2 - this.f_11884601.m_09235706(rightTxt) - 8, folderY + 8, 0xFFFFFFFF);
+        }
+        folderHitbox = new int[]{folderX1, folderY, folderX2, folderY + folderH};
+
+        int filterBarY = folderY + folderH + 3;
+        int searchX1 = folderX1;
+        int searchX2 = folderX2 - 112;
+        boolean searchHover = modal == ModalType.NONE
+                && mouseX >= searchX1 && mouseX <= searchX2
+                && mouseY >= filterBarY && mouseY < filterBarY + 18;
+        ReplayUi.drawPanel(searchX1, filterBarY, searchX2, filterBarY + 18,
+                searchFocused ? 0xD0000000 : (searchHover ? 0x90000000 : 0x70000000),
+                searchFocused ? 0x99FFFFFF : 0x2EFFFFFF);
+        if (searchQuery.isEmpty() && !searchFocused) {
+            this.f_11884601.m_72964882("§8Search title, map, server, note... (Ctrl+F)", searchX1 + 6, filterBarY + 5, 0xFF888888);
+            searchClearHitbox = null;
+        } else {
+            boolean curBlink = searchFocused && ((System.currentTimeMillis() / 400L) % 2L == 0L);
+            String shownQ = searchQuery + (curBlink ? "_" : "");
+            int maxSearchPx = (searchX2 - searchX1) - 24;
+            while (this.f_11884601.m_09235706(shownQ) > maxSearchPx && shownQ.length() > 1) {
+                shownQ = shownQ.substring(1);
+            }
+            this.f_11884601.m_72964882(shownQ, searchX1 + 6, filterBarY + 5, 0xFFFFFFFF);
+            if (!searchQuery.isEmpty()) {
+                int clrX1 = searchX2 - 16;
+                this.f_11884601.m_72964882("§7x", clrX1 + 5, filterBarY + 5, 0xFFAAAAAA);
+                searchClearHitbox = new int[]{clrX1, filterBarY, searchX2, filterBarY + 18};
+            } else {
+                searchClearHitbox = null;
+            }
+        }
+        searchHitbox = new int[]{searchX1, filterBarY, searchX2, filterBarY + 18};
+
+        int rowsTop = filterBarY + 22;
         rowHitboxes.clear();
         if (replays.isEmpty()) {
-            String empty = "§7No replays yet. Matches auto-record in game, or click + Open Link.";
-            this.f_11884601.m_72964882(empty, Math.max(listX + 10, cx - (this.f_11884601.m_09235706(empty) / 2)), listTop + 26, 0xFFAAAAAA);
+            String empty = !searchQuery.isEmpty() || modeFilterIdx != 0
+                    ? "§7No replays match your current search or mode filter."
+                    : (viewingFavorites
+                    ? "§7Favorites folder is empty. Select a replay and click + Favorite."
+                    : "§7No replays yet. Matches auto-record in game, or click + Open Link.");
+            this.f_11884601.m_72964882(empty, Math.max(listX + 10, cx - (this.f_11884601.m_09235706(empty) / 2)), rowsTop + 22, 0xFFAAAAAA);
         } else {
             int rowH = 36;
-            int visible = Math.max(1, (listBottom - listTop - 8) / rowH);
+            int visible = Math.max(1, (listBottom - rowsTop - 4) / rowH);
+            visibleRowCount = visible;
             int maxScroll = Math.max(0, replays.size() - visible);
             if (scrollOffset > maxScroll) scrollOffset = maxScroll;
             if (scrollOffset < 0) scrollOffset = 0;
@@ -408,13 +660,13 @@ public class ReplayManagerScreen extends C_85740840 {
             boolean hasScroll = replays.size() > visible;
             int cardRight = listX + listW - (hasScroll ? 11 : 5);
             SimpleDateFormat sdf = new SimpleDateFormat("MM/dd HH:mm:ss");
-            int y = listTop + 4;
+            int y = rowsTop;
             for (int i = scrollOffset; i < replays.size() && (y + rowH - 3) <= listBottom; i++) {
                 ReplayMetadata m = replays.get(i);
                 boolean sel = (i == selectedIdx);
                 boolean hover = mouseX >= listX + 5 && mouseX <= cardRight && mouseY >= y && mouseY < y + rowH - 3;
                 int bg = sel ? 0xA8000000 : (hover ? 0x80000000 : 0x58000000);
-                int border = sel ? 0xCCFFFFFF : (hover ? 0x38FFFFFF : 0x16FFFFFF);
+                int border = sel ? 0xCCFFFFFF : (hover ? 0x38FFFFFF : (m.pinned ? 0x2EFFFFFF : 0x16FFFFFF));
                 ReplayUi.drawPanel(listX + 5, y, cardRight, y + rowH - 3, bg, border);
 
                 int iconSize = 26;
@@ -423,7 +675,8 @@ public class ReplayManagerScreen extends C_85740840 {
                 renderServerIcon(m, iconX, iconY, iconSize);
                 int textX = iconX + iconSize + 8;
 
-                String pinPrefix = (m.imported ? "§7[Shared] " : "") + (m.pinned ? "§e★ " : "");
+                String pinPrefix = (m.imported ? "§7[Shared] " : "")
+                        + (m.pinned ? "§f★ " : "");
                 String noteTag = "";
                 if (m.note != null && !m.note.trim().isEmpty()) {
                     String n = m.note.trim();
@@ -435,9 +688,17 @@ public class ReplayManagerScreen extends C_85740840 {
                 String sizeStr = m.fileSizeBytes >= 1048576L
                         ? String.format(Locale.US, "%.1fMB", m.fileSizeBytes / 1048576.0)
                         : Math.max(1L, m.fileSizeBytes / 1024L) + "KB";
+                String warnTag = "";
+                if (m.incomplete || m.getTotalDroppedRecords() > 0) {
+                    int dropped = m.getTotalDroppedRecords();
+                    warnTag = dropped > 0
+                            ? ("  §8·  §c[!" + dropped + " dropped]")
+                            : "  §8·  §c[! Incomplete]";
+                }
                 String line2 = "§7" + dateStr + "  §8·  §7" + m.getFormattedDuration()
                         + "  §8·  §7" + sizeStr
-                        + (m.serverIp != null && !m.serverIp.isEmpty() ? ("  §8·  §7" + m.serverIp) : "");
+                        + (m.serverIp != null && !m.serverIp.isEmpty() ? ("  §8·  §7" + m.serverIp) : "")
+                        + warnTag;
 
                 this.f_11884601.m_72964882(line1, textX, y + 6, 0xFFFFFFFF);
                 this.f_11884601.m_72964882(line2, textX, y + 18, 0xFF9CA3AF);
@@ -446,7 +707,7 @@ public class ReplayManagerScreen extends C_85740840 {
                 y += rowH;
             }
             if (hasScroll) {
-                ReplayUi.drawScrollbar(listX + listW - 7, listTop + 4, Math.max(10, listBottom - listTop - 8),
+                ReplayUi.drawScrollbar(listX + listW - 7, rowsTop, Math.max(10, listBottom - rowsTop - 4),
                         replays.size(), visible, scrollOffset);
             }
         }
@@ -527,13 +788,51 @@ public class ReplayManagerScreen extends C_85740840 {
                         }
                         showToast("§fImported shared replay: " + imported.getDisplayTitle());
                         rebuildButtons();
-                        tryInitiatePlay(imported);
+                        if (playAfterImportConfirm) {
+                            tryInitiatePlay(imported);
+                        }
                     } else {
                         rebuildButtons();
                     }
                     return;
                 }
                 rebuildButtons();
+            }
+
+            if (st == ReplayShareManager.ImportStatus.AWAITING_CONFIRM) {
+                ReplayShareManager.PendingImportPreview preview = ReplayShareManager.getPendingPreview();
+                int boxW = 408;
+                int boxH = 160;
+                int x1 = cx - boxW / 2, y1 = cy - 80;
+                ReplayUi.drawTopAccentCard(x1, y1, x1 + boxW, y1 + boxH, 0);
+
+                String title = "§f§lConfirm Shared Replay Import";
+                this.f_11884601.m_72964882(title, cx - this.f_11884601.m_09235706(title) / 2, y1 + 10, 0xFFFFFFFF);
+                String warn = "§7Validated .rplus archive. Review details below before saving:";
+                this.f_11884601.m_72964882(warn, cx - this.f_11884601.m_09235706(warn) / 2, y1 + 24, 0xFF9CA3AF);
+
+                ReplayMetadata pm = preview != null ? preview.metadata : null;
+                String pTitle = pm != null ? pm.getDisplayTitle() : "Shared Replay";
+                if (pTitle.length() > 46) pTitle = pTitle.substring(0, 43) + "...";
+                String pHost = preview != null && !preview.sourceHost.isEmpty() ? preview.sourceHost : "Unknown host";
+                String pSize = ReplayStorage.formatSizeBytes(preview != null ? preview.fileSizeBytes : 0L);
+                String pDur = pm != null ? pm.getFormattedDuration() : "00:00";
+                String pSrv = pm != null && pm.serverIp != null && !pm.serverIp.isEmpty() ? pm.serverIp : "Unknown";
+                String pNote = pm != null && pm.note != null ? pm.note.trim() : "";
+                if (pNote.length() > 44) pNote = pNote.substring(0, 41) + "...";
+
+                ReplayUi.drawPanel(x1 + 14, y1 + 38, x1 + boxW - 14, y1 + 114, 0xAA000000, 0x2EFFFFFF);
+                this.f_11884601.m_72964882("§7Title:   §f" + pTitle, x1 + 22, y1 + 45, 0xFFFFFFFF);
+                this.f_11884601.m_72964882("§7Source:  §f" + pHost + "  §8·  §7Size: §f" + pSize, x1 + 22, y1 + 59, 0xFFFFFFFF);
+                this.f_11884601.m_72964882("§7Match:   §f" + pDur + "  §8·  §7Server: §f" + pSrv, x1 + 22, y1 + 73, 0xFFFFFFFF);
+                if (!pNote.isEmpty()) {
+                    this.f_11884601.m_72964882("§7Note:    §f" + pNote, x1 + 22, y1 + 87, 0xFFFFFFFF);
+                } else if (pm != null && (!pm.gameType.isEmpty() || !pm.mapName.isEmpty())) {
+                    String gm = (!pm.gameType.isEmpty() ? pm.gameType : "")
+                            + (!pm.mapName.isEmpty() ? (" · " + pm.mapName) : "");
+                    this.f_11884601.m_72964882("§7Details: §f" + gm, x1 + 22, y1 + 87, 0xFFFFFFFF);
+                }
+                return;
             }
 
             int boxW = 398;
@@ -594,6 +893,37 @@ public class ReplayManagerScreen extends C_85740840 {
             ReplayPlayer.seekToMs(Math.round(frac * ReplayPlayer.getDurationMs()));
             return;
         }
+        if (mouseButton == 0 && searchClearHitbox != null
+                && mouseX >= searchClearHitbox[0] && mouseX <= searchClearHitbox[2]
+                && mouseY >= searchClearHitbox[1] && mouseY <= searchClearHitbox[3]) {
+            searchQuery = "";
+            searchFocused = true;
+            selectedIdx = 0;
+            scrollOffset = 0;
+            refreshList();
+            rebuildButtons();
+            return;
+        }
+        if (mouseButton == 0 && searchHitbox != null
+                && mouseX >= searchHitbox[0] && mouseX <= searchHitbox[2]
+                && mouseY >= searchHitbox[1] && mouseY <= searchHitbox[3]) {
+            searchFocused = true;
+            return;
+        }
+        if (mouseButton == 0) {
+            searchFocused = false;
+        }
+        if (mouseButton == 0 && folderHitbox != null
+                && mouseX >= folderHitbox[0] && mouseX <= folderHitbox[2]
+                && mouseY >= folderHitbox[1] && mouseY <= folderHitbox[3]) {
+            viewingFavorites = !viewingFavorites;
+            selectedIdx = 0;
+            scrollOffset = 0;
+            lastClickedRow = -1;
+            refreshList();
+            rebuildButtons();
+            return;
+        }
         for (int[] box : rowHitboxes) {
             if (mouseX >= box[0] && mouseX <= box[2] && mouseY >= box[1] && mouseY <= box[3]) {
                 int clicked = box[4];
@@ -602,6 +932,7 @@ public class ReplayManagerScreen extends C_85740840 {
                 lastClickedRow = clicked;
                 lastRowClickMs = now;
                 selectedIdx = clicked;
+                rebuildButtons();
                 if (isDoubleClick) {
                     ReplayMetadata sel = getSelectedMeta();
                     if (sel != null) {
@@ -670,6 +1001,12 @@ public class ReplayManagerScreen extends C_85740840 {
             if (ReplayShareManager.isBusy()) {
                 return;
             }
+            if (ReplayShareManager.getStatus() == ReplayShareManager.ImportStatus.AWAITING_CONFIRM) {
+                if (keyCode == Keyboard.KEY_RETURN || keyCode == Keyboard.KEY_NUMPADENTER) {
+                    handleModalButton(BTN_MODAL_CONFIRM);
+                }
+                return;
+            }
             if (keyCode == Keyboard.KEY_RETURN || keyCode == Keyboard.KEY_NUMPADENTER) {
                 handleModalButton(BTN_MODAL_CONFIRM);
                 return;
@@ -688,6 +1025,44 @@ public class ReplayManagerScreen extends C_85740840 {
             if (typedChar >= 33 && typedChar != 127 && linkDraft.length() < 2048) {
                 linkDraft += typedChar;
             }
+            return;
+        }
+        boolean ctrl = Keyboard.isKeyDown(Keyboard.KEY_LCONTROL) || Keyboard.isKeyDown(Keyboard.KEY_RCONTROL);
+        if (ctrl && keyCode == Keyboard.KEY_F) {
+            searchFocused = true;
+            return;
+        }
+        if (searchFocused) {
+            if (keyCode == Keyboard.KEY_ESCAPE || keyCode == Keyboard.KEY_RETURN || keyCode == Keyboard.KEY_NUMPADENTER) {
+                searchFocused = false;
+                return;
+            }
+            if (keyCode == Keyboard.KEY_BACK) {
+                if (!searchQuery.isEmpty()) {
+                    searchQuery = searchQuery.substring(0, searchQuery.length() - 1);
+                    selectedIdx = 0;
+                    scrollOffset = 0;
+                    refreshList();
+                    rebuildButtons();
+                }
+                return;
+            }
+            if (typedChar >= 32 && typedChar != 127 && searchQuery.length() < 64) {
+                searchQuery += typedChar;
+                selectedIdx = 0;
+                scrollOffset = 0;
+                refreshList();
+                rebuildButtons();
+            }
+            return;
+        }
+        if (viewingFavorites && keyCode == Keyboard.KEY_BACK) {
+            viewingFavorites = false;
+            selectedIdx = 0;
+            scrollOffset = 0;
+            lastClickedRow = -1;
+            refreshList();
+            rebuildButtons();
             return;
         }
         if (keyCode == Keyboard.KEY_ESCAPE) {
@@ -806,5 +1181,6 @@ public class ReplayManagerScreen extends C_85740840 {
         C_37925375.m_55656894(770, 771, 1, 0);
         C_29058632.m_38144770(x, y, 0.0f, 0.0f, size, size, (float) size, (float) size);
         C_37925375.m_72824863(); // disableBlend
+        C_37925375.m_64365553(1.0f, 1.0f, 1.0f, 1.0f);
     }
 }
